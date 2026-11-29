@@ -5,7 +5,9 @@
 # make clean
 
 CC65 = cl65
-CFLAGS = -t c64 -Oirs -m chessui.map -Wl -D,__STACKSIZE__=0x1000
+# __HIMEM__=0xB000: BSS e stack C confinati sotto il charset ($B000-$B7FF);
+# charset $B000, schermo $B800 in banca VIC 2, stack C $A000-$AFFF.
+CFLAGS = -t c64 -Oirs -m chessui.map -Wl -D,__STACKSIZE__=0x1000 -Wl -D,__HIMEM__=0xB000
 
 all: chessui.prg
 

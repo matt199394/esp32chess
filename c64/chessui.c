@@ -14,9 +14,14 @@
  * Il C64 NON genera mosse ne' valuta: mantiene solo una copia della
  * posizione per il display (lboard); la legalita' la decide sempre l'ESP32.
  *
- * Schermo a $C400, charset a $C800 (banca VIC 3): il BSS resta sotto
- * $9000 (dove il linker mette lo stack) e non puo' sforare nello schermo
- * come accadeva con lo schermo a $8400.
+ * Schermo a $B800, charset a $B000 (banca VIC 2, in cima alla banca,
+ * RAM perche' il runtime cc65 toglie il BASIC da $01; charset e schermo
+ * NON si sovrappongono: charset $B000-$B7FF, schermo $B800-$BBFF). Lo
+ * stack C di cc65 (>= 2.19) sta in cima al MAIN, qui sotto $B000
+ * ($A000-$AFFF): non toccare quella zona. Il linker (-D __HIMEM__=0xB000)
+ * confina BSS e stack C sotto $B000 e fallisce la build se sforano,
+ * quindi non possono piu' invadere schermo/charset (il freeze della
+ * V22) ne' la riga 0 (corruzione V21).
  */
 
 #include <conio.h>
@@ -73,12 +78,15 @@ typedef signed long    s32;
 
 static const unsigned char promoType[4] = { KNIGHT, BISHOP, ROOK, QUEEN };
 
-/* ---- layout: schermo in banca VIC 3, scacchiera 3x3 caratteri per casa ---- */
-#define SCR_BASE   0xC400   /* banca VIC 3: $C000-$CFFF e' RAM libera; il
-                              * BSS del linker puo' arrivare fino a $9000
-                              * (stack) senza toccare lo schermo */
+/* ---- layout: schermo in cima alla banca VIC 2, 3x3 caratteri per casa ---- */
+#define SCR_BASE   0xB800   /* banca VIC 2: RAM per il CPU (crt0 cc65
+                              * toglie il BASIC da $01) e visibile al VIC;
+                              * sopra non c'e' niente, il charset sta a
+                              * $B000-$B7FF, lo stack C a $A000-$AFFF e il
+                              * BSS fino a $A000 (garantito da
+                              * __HIMEM__=0xB000) */
 #define COL_BASE   0xD800
-#define CHR_BASE   0xC800
+#define CHR_BASE   0xB000
 
 #define BOARD_X    14
 #define BOARD_Y    1
@@ -750,7 +758,7 @@ static void draw_board(void)
 
     scr_clear();
     scr_puts(0, 0, "ESP32CHESS", COL_TITLE);
-    scr_puts(11, 0, "V22", COL_HINT);  /* marcatore build: se non appare,
+    scr_puts(11, 0, "V23", COL_HINT);  /* marcatore build: se non appare,
                                             sulla C64 gira un .prg vecchio */
 
     if (!emptyBoard)
@@ -2337,7 +2345,7 @@ int main(void)
     POKE(0xD021, COLOR_BLACK);               /* sfondo */
 
     comm_install();                          /* handler NMI al piu' presto */
-    install_charset();                       /* charset a $C800: finche' il VIC
+    install_charset();                       /* charset a $B000: finche' il VIC
                                                 resta in banca 0 non si vede */
     new_board_local();
     humanColor = WHITE;
@@ -2349,14 +2357,14 @@ int main(void)
     segWho = SEG_PLAYER;
     segT0 = (u32)clock();
 
-    /* il menu si prepara in RAM ($C400) mentre a video c'e' ancora lo
+    /* il menu si prepara in RAM ($B800) mentre a video c'e' ancora lo
      * schermo del BASIC: al flip appare gia' completo (scacchiera vuota
      * E menu), senza la flash di scacchiera malformata (che prima si
      * vedeva finche' charset e screen non erano pronti dopo la
      * commutazione di $D018) */
     show_menu_screen();
-    POKE(0xDD00, (u8)(PEEK(0xDD00) & 0xFC));           /* banca VIC 3 */
-    POKE(0xD018, 0x13);                      /* schermo $C400, charset $C800 */
+    POKE(0xDD00, (u8)((PEEK(0xDD00) & 0xFC) | 0x01));  /* banca VIC 2 */
+    POKE(0xD018, 0xEC);                      /* schermo $B800, charset $B000 */
 
     first = 1;
     menuSel = 0;                     /* il cursore resta dove l'hai lasciato */

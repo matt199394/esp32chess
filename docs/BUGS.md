@@ -961,3 +961,50 @@ di finali che l'umano può vincere in un numero minimo di mosse).
 - Build cc65 e prova su hardware/VICE da fare lato utente; confermare il
   marcatore V21->V22 nel titolo e controllare `chessui.map`
   (`__BSS_RUN__` + `__BSS_SIZE__` deve restare sotto $9000).
+
+## Sessione 19 — Freeze totale della V22: il charset cancellava lo stack C (V22 → V23)
+
+### Problema (segnalato su hardware reale)
+
+Con la V22, dopo `RUN` di `chessui.prg`: **blocco totale, nessuna
+scacchiera** (si vedeva solo il testo del BASIC). Diagnosi confermata
+(anche da Claude AI, che ha indovinato): con la `c64.cfg` standard di
+cc65 >= 2.19 il MAIN arriva fino a $D000 e **lo stack C di cc65 sta in
+cima al MAIN, quindi $C000-$CFFF** (`c_sp = __MAIN_START__ +
+__MAIN_SIZE__` in `crt0.s`). La V22 aveva messo il charset a
+$C800-$CFFF, cioe' dentro lo stack: `install_charset()` azzera i 2048
+byte del charset cancellando anche le proprie variabili locali e i
+frame delle funzioni chiamanti (il contatore `j` cadeva a ~$CFF3) e il
+programma muore prima ancora del flip di $DD00/$D018. Riprodotto e
+verificato in un emulatore 6502 minimale: loop infinito dentro
+`_install_charset`, poi salto a $0000.
+
+Era anche la spiegazione mancante della V21: con lo schermo a $8400 il
+BSS finiva a $82BA, a soli ~326 byte dallo schermo — l'headroom era
+cosi' piccolo che la corruzione della riga 0 era questione di pochi
+byte di BSS in piu'.
+
+### Cosa e' stato fatto
+
+- **Banca VIC 2, in cima alla banca**, sopra al programma e lontana
+  dallo stack: charset **$B000-$B7FF**, schermo **$B800-$BBFF**
+  (`SCR_BASE`/`CHR_BASE`), `$DD00` banca 2 (`%01`), `$D018` = $EC.
+  Charset e schermo non si sovrappongono (a differenza della proposta
+  iniziale $B800/$BC00, dove la meta' alta del charset — glifi dei
+  pezzi da 0x80 in su e blocco 0xE0 — sarebbe coincisa con lo schermo).
+- **Makefile: `-Wl -D,__HIMEM__=0xB000`**: il linker confina BSS e
+  stack C (4 KB, $A000-$AFFF) sotto $B000 e fallisce la build se
+  sforano. Il BSS ora ha ~7,5 KB di headroom (finiva a $82BD) e la
+  corruzione della riga 0 della V21 diventa strutturalmente impossibile.
+- Marcatore di build: **V23**.
+
+### Verifica
+
+- Build cc65: `__BSS_RUN__`=$71C0, `__BSS_SIZE__`=$10FD (fine $82BD,
+  ben sotto il limite $A000); MAIN $080D-$AFFF.
+- Emulatore 6502 minimale: menu principale e lista partite famose
+  renderizzati correttamente, riga 0 pulita, nessun freeze (la V22
+  nello stesso emulatore si bloccava dentro `install_charset`).
+- Prova su hardware reale da fare lato utente: confermare il
+  marcatore V23 nel titolo, il menu a cursore e un arrocco dell'AI
+  (re su g8, torre su f8).
