@@ -63,6 +63,7 @@ Tutti i comandi sono **1 byte + eventuali parametri**; tutte le risposte sono
 | `FAME_LOAD` | `0x46` 'F' | 1 byte: indice partita famosa (0..29) | prepara il replay: `ACK` + n lo + n hi (n = semimosse della partita) |
 | `FAME_NEXT` | `0x50` 'P' | — | applica la prossima semimossa della partita famosa: `MOVED` + flags + mossa lo + mossa hi, oppure `GAME_OVER` a lista esaurita |
 | `END_LOAD`  | `0x53` 'S' | 1 byte: indice finale (0..6) | carica la posizione del finale: `ACK`. L'umano gioca il lato che vince (impostato dall'ESP32); se dopo il carico tocca al motore (difensore) la UI manda `GO` |
+| `960_LOAD`  | `0x39` '9' | 8 byte: tipo pezzo (2..6) della traversa bianca a1..h1 | carica una posizione Chess960 (la nera è la specchiata a8..h8): `ACK` se il layout è valido (un re strettamente fra le due torri, una donna, due torri, due cavalli, due alfieri su colori opposti), altrimenti `ILLEGAL` (gli 8 byte vengono comunque consumati). Se dopo il carico tocca al motore (umano nero) l'ESP32 apre con `BEST_MOVE` |
 
 ### ESP32 → C64
 
@@ -87,6 +88,25 @@ bit 14..15 promozione: 0=N, 1=B, 2=R, 3=Q
 - La promozione a cavallo ha indice 0: usare `is_promo()` (pedone che arriva
   sull'ultima traversa), **mai** `M_PROMO(m) != 0`.
 - Sull'ESP32 il byte lo è `m & 0xFF`, il byte hi è `(m >> 8) & 0xFF`.
+
+### Arrocco Chess960 (regole FIDE 960, arrocco completo)
+
+- La codifica della mossa è **re -> casa della propria torre** (cattura del
+  proprio pezzo, mai ambigua: un re non può catturare una torre avversaria
+  con questa forma). È quella che produce naturalmente la UI joystick
+  (selezioni il re, poi la torre).
+- Resta accettata la codifica standard **re ±2** (e1g1/e1c1): serve per il
+  replay delle partite famose (le mosse archiviate usano quella forma);
+  `castle_normalize()` sul lato ESP32 converte comunque la forma ±2 in
+  re-prende-torre prima di cercarla tra le legali.
+- Legalità (`castle_ok`): diritti dell'ala, percorso del re libero (salvo la
+  casa della torre), percorso della torre libero (salvo la casa del re), re
+  non sotto scacco né attraversamento/arrivo battuti, calcolati con re E
+  torre rimossi dalla board (la torre può attraversare case battute).
+- Il re finisce su g/c, la torre su f/d, come nello standard.
+- `UNDO` durante una partita 960 ricarica la posizione iniziale 960 (non la
+  standard); il layout resta su entrambi i lati finché `NEW_GAME`, `QUIT`
+  o `FAME_LOAD` non lo azzerano.
 
 ### Flags di `BEST_MOVE` e `MOVED`
 
@@ -114,11 +134,15 @@ generate e validate da `tools/pgn2moves.c`, una per volta:
 
 1. il C64 manda `FAME_LOAD` + indice: l'ESP32 riparte dalla posizione
    iniziale e risponde `ACK` + n lo + n hi;
-2. il C64 manda `FAME_NEXT` per ogni semimossa (con la sua cadenza di
-   display): l'ESP32 la applica e risponde `MOVED` + flags + mossa lo/hi,
-   così il C64 disegna solo le case toccate e calcola la SAN locale;
-3. dopo l'ultima semimossa un ulteriore `FAME_NEXT` chiude con
-   `GAME_OVER` reason 0 e il risultato storico.
+2. il C64 manda `FAME_NEXT` solo su richiesta dell'utente: joystick destra
+   (o CRSR) = una semimossa avanti, sinistra = una indietro (l'ESP32
+   ricarica la partita con `FAME_LOAD` e riapplica le semimosse precedenti
+   in silenzio); l'ESP32 risponde `MOVED` + flags + mossa lo/hi, così il
+   C64 disegna solo le case toccate e calcola la SAN locale. Il nome della
+   partita è mostrato sotto il titolo;
+3. dopo l'ultima semimossa un ulteriore "avanti" chiude con
+   `GAME_OVER` reason 0 e il risultato storico. La UI esce dal replay verso
+   il menu con `QUIT`.
 
 ## Finali
 

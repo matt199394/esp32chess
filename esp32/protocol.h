@@ -23,6 +23,10 @@
                              * risponde ACK e carica la posizione (l'umano
                              * gioca il lato che vince); se dopo il carico
                              * tocca al motore la UI manda CMD_GO */
+#define CMD_960_LOAD  0x39   /* '9' + 8 byte: tipo pezzo (2..6) per la traversa
+                             * bianca a1..h1 (la nera e' la specchiata a8..h8);
+                             * risponde ACK o RSP_ILLEGAL se il layout non
+                             * e' un Chess960 valido */
 
 /* ---- risposte ESP32 -> C64 ---- */
 #define RSP_ILLEGAL   0x00

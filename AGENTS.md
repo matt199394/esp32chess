@@ -19,11 +19,16 @@ c64esp32cart), il **C64 fa solo da UI** (scacchiera, tastiera, testo, suoni).
   neri solidi, bianchi a contorno), pannello sinistro, effetti sonori SID,
   joystick port 2,
   menu a cursore (freccia laterale, su/giu joystick, fire = seleziona;
-  tasti CRSR e RETURN come equivalente tastiera, '.' = indietro),
-  doppio timer (giocatore/AI), mossa del giocatore mostrata subito (snapshot/restore),
+  tasti CRSR e RETURN come equivalente tastiera, '.' = indietro;
+  principale a 5 voci: FAMOSE, GIOCA, SCACCHI 960, FINALI, CREDITS),
+  doppio timer (giocatore/AI, una riga sotto il titolo), mossa del giocatore
+  mostrata subito (snapshot/restore),
   avviso "SCACCO!" (rosso = sei sotto scacco, giallo = hai dato scacco),
-  cronologia mosse a schermo + undo con `u`, fine partita con N = menu principale
-  (livello+colore riprodotti ogni volta) e Q = esci.
+  cronologia mosse a schermo + undo con `u`, replay manuale delle partite
+  famose (joystick destra = avanti, sinistra = indietro, nome della partita
+  sotto il titolo), partite Chess960 con arrocco completo FIDE,
+  e uscita SOLO con `Q` = menu principale (in qualunque momento della
+  partita e sul risultato; il tasto N non esiste piu').
 - **NOTA** patte reclamabili (50 halfmove, triplica ripetizione) NON chiudono
   la partita: arrivano come flag `F_DRAW50`/`F_DRAWREP` e sono mostrate come
   avviso; chiudono solo matto/stallo/materiale/75 halfmove/ripetizione 5x.
@@ -94,6 +99,16 @@ tools/vice_test_timeout.py  esegue test_timeout.prg in x64sc, controlla il bordo
    expert d8/6s. `quiesceMax = 4`.
 6. **UNDO** ricostruisce la partita dall'inizio riapplicando le mosse tranne le
    ultime due (sia ESP32 sia C64, con storico locale). Semplice e corretto.
+   In una partita 960 riparte dalla posizione 960 (`pos960` su ESP32,
+   `start960` sulla UI), azzerata solo da `NEW_GAME`/`QUIT`/`FAME_LOAD`.
+7. **Chess960, arrocco completo** (scelta esplicita dell'utente): la mossa di
+   arrocco viaggia come **re -> casa della propria torre** (forma ±2 accettata
+   per il replay delle famose, via `castle_normalize()`); la legalità completa
+   è in `castle_ok()` (percorsi liberi re/torre scavaltrandosi a vicenda, case
+   battute con re e torre rimossi). Le case di partenza di re e torri vengono
+   da `setup_castling()`, chiamata anche da `new_game()` (posizione standard).
+   Il motore 960 è validato con perft incrociato C/Python su layout critici
+   (re su b1/c1/e1/g1) oltre al perft standard.
 
 ## Insidie già pagate (non reintrodurle)
 

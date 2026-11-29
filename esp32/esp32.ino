@@ -188,6 +188,12 @@ static u16 gameHistN = 0;
  * lo azzera prima di load_endgame(). */
 static uint8_t endActive = 0xFF;
 
+/* Chess960: traversa bianca di partenza (tipi 2..6, a1..h1) e flag "una
+ * posizione 960 e' in corso" (serve a UNDO, che ricarica la posizione
+ * iniziale 960 invece del nuovo_game standard). */
+static uint8_t pos960[8];
+static uint8_t has960 = 0;
+
 static uint8_t levelDepth(uint8_t lv) {
   switch (lv) {
     case LEVEL_EASY:   return 2;
@@ -303,6 +309,7 @@ static void handleNewGame(void) {
   new_game();
   gameHistN = 0;
   endActive = 0xFF;
+  has960 = 0;
   linkWriteByte(RSP_ACK);
   if (humanColor == BLACK) sendBestMove();   /* il computer (bianco) apre */
 }
@@ -333,7 +340,7 @@ static void handleMove(void) {
   u16 m = (u16)(lo | (hi << 8));
   DBG("MOVE: m=0x%04X\n", (unsigned)m);
 
-  u16 legal = engineFindLegalMove(m);
+  u16 legal = engineFindLegalMove(castle_normalize(m));
   if (legal == MOVE_NONE) {
     DBG("MOVE: ILLEGAL\n");
     linkWriteByte(RSP_ILLEGAL);
@@ -401,6 +408,71 @@ static void handleEndLoad(void) {
   linkWriteByte(RSP_ACK);
 }
 
+/* ---- Chess960: posizione iniziale casuale, arrocco completo FIDE ---- */
+
+/* Ricarica la posizione 960 data (traversa bianca in layout[0..7], la nera
+ * e' la specchiata a 112+i). Re e torri nelle case di partenza: setup_castling
+ * costruisce la maschera dei diritti su quelle case, cosi' l'arrocco 960
+ * (il re salta sulla propria torre) usa lo stesso percorso dello standard. */
+static void load_960(const uint8_t *layout) {
+  u8 i, kf = 0, rq = 0xFF, rk = 0xFF;
+
+  for (i = 0; i < 128; i++) board[i] = 0;
+  for (i = 0; i < 8; i++) {
+    board[i] = MAKE_PIECE(layout[i], WHITE);
+    board[112 + i] = MAKE_PIECE(layout[i], BLACK);
+    board[16 + i] = MAKE_PIECE(PAWN, WHITE);
+    board[96 + i] = MAKE_PIECE(PAWN, BLACK);
+    if (layout[i] == KING) kf = i;
+    if (layout[i] == ROOK) { if (rq == 0xFF) rq = i; rk = i; }
+  }
+  side = WHITE;
+  epSq = -1;
+  halfmove = 0;
+  setup_castling(rq, rk, (u8)(112 + rq), (u8)(112 + rk));
+  kingSq[WHITE] = kf;
+  kingSq[BLACK] = (u8)(112 + kf);
+  refresh_eval();
+  compute_key();
+  reset_history();
+  gameHistN = 0;
+  endActive = 0xFF;
+  has960 = 1;
+}
+
+static void handle960Load(void) {
+  uint8_t layout[8];
+  u8 i, nK = 0, nQ = 0, nR = 0, nN = 0, nB = 0, bW = 0, bB = 0;
+  u8 kf = 0, r1 = 0xFF, r2 = 0xFF;
+  u8 ok = 1;
+
+  for (i = 0; i < 8; i++) {
+    int t = linkReadByte(2000);
+    if (t < KNIGHT || t > KING) { ok = 0; t = EMPTY; }
+    layout[i] = (uint8_t)t;
+    switch (t) {
+      case KING:   nK++; kf = (u8)i; break;
+      case QUEEN:  nQ++; break;
+      case ROOK:   nR++; if (r1 == 0xFF) r1 = (u8)i; else r2 = (u8)i; break;
+      case KNIGHT: nN++; break;
+      default:     nB++; if (i & 1) bB++; else bW++; break;
+    }
+  }
+  /* regole Chess960: un re (strettamente fra le due torri), una donna, due
+   * torri, due cavalli, due alfieri su case di colore opposto. Tutti gli 8
+   * byte vengono comunque consumati: fermarsi prima lascerebbe byte nel
+   * flusso, letti poi come comandi. */
+  if (!ok || nK != 1 || nQ != 1 || nR != 2 || nN != 2 || nB != 2 ||
+      bW != 1 || bB != 1 || kf <= r1 || kf >= r2) {
+    linkWriteByte(RSP_ILLEGAL);
+    return;
+  }
+  for (i = 0; i < 8; i++) pos960[i] = layout[i];
+  load_960(pos960);
+  linkWriteByte(RSP_ACK);
+  if (humanColor == BLACK) sendBestMove();   /* il computer (bianco) apre */
+}
+
 /* UNDO: ricostruisce la partita dall'inizio riapplicando tutte le mosse
  * tranne le ultime due. Semplice e corretto (niente undo incrementale).
  * In un finale si riparte dalla posizione del finale, non dal nuovo_game. */
@@ -409,6 +481,7 @@ static void handleUndo(void) {
     u16 keep = (u16)(gameHistN - 2);
     u16 i;
     if (endActive != 0xFF) load_endgame(endActive);
+    else if (has960)       load_960(pos960);
     else                   new_game();
     gameHistN = 0;
     for (i = 0; i < keep; i++) { commit_move(gameHist[i]); gameHistN++; }
@@ -420,6 +493,7 @@ static void handleQuit(void) {
   new_game();
   gameHistN = 0;
   endActive = 0xFF;
+  has960 = 0;
   linkWriteByte(RSP_ACK);
 }
 
@@ -447,6 +521,7 @@ static void handleFameLoad(void) {
   famIdx = (u16)idx;
   famPos = 0;
   endActive = 0xFF;
+  has960 = 0;
   new_game();
   gameHistN = 0;
   linkWriteByte(RSP_ACK);
@@ -507,6 +582,7 @@ static void dispatch(uint8_t cmd) {
     case CMD_FAME_LOAD: handleFameLoad(); break;
     case CMD_FAME_NEXT: handleFameNext(); break;
     case CMD_END_LOAD:  handleEndLoad();  break;
+    case CMD_960_LOAD:  handle960Load();  break;
     default: break;                       /* comando ignoto: ignora */
   }
 }
