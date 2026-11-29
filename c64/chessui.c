@@ -96,8 +96,12 @@ static const unsigned char promoType[4] = { KNIGHT, BISHOP, ROOK, QUEEN };
 #define PANEL_W    13
 
 #define COL_TITLE  COLOR_YELLOW      /* titoli */
-#define COL_KEY    COLOR_LIGHTGREEN  /* tasti 1/2/3 */
+#define COL_KEY    COLOR_LIGHTGREEN  /* cursore dei menu */
 #define COL_HINT   COLOR_GRAY2       /* righe di aiuto, versione */
+
+/* cursore dei menu: freccia disegnata sul glyph '<' (0x3C), mai usato
+ * dai testi (vedi cursorArrow in install_charset) */
+#define CURSOR_CHR 0x3C
 
 #define KB_COL     7                 /* prima colonna del testo digitato */
 
@@ -116,7 +120,7 @@ static u8 pendSan[8];               /* SAN della mossa in attesa di conferma */
 
 /* partite famose: mantieni allineato con FAME_COUNT in esp32/famous_games.h
  * (le etichette sono solo per il menu C64; le mosse stanno sull'ESP32;
- * il numero di tasto lo aggiunge ask_fame) */
+ * la voce e' scelta a cursore da ask_fame) */
 #define FAME_N 30
 static const char * const fameLabel[FAME_N] = {
     "ANDERSSEN-KIESERITZKY 1851",
@@ -419,20 +423,21 @@ static void scr_clear(void)
     }
 }
 
-/* voce "tasto testo": il testo viene troncato a maxx, quindi non puo'
- * mai finire sulla scacchiera (pannello) o a capo (schermo intero) */
-static void put_item(u8 y, char key, const char *txt, u8 color, u8 maxx)
+/* voce di menu: colonna 0 = cursore (freccia se selezionata, spazio altrimenti);
+ * il testo viene troncato a maxx, quindi non puo' mai finire sulla
+ * scacchiera (pannello) o a capo (schermo intero) */
+static void put_item(u8 y, u8 selected, const char *txt, u8 color, u8 maxx)
 {
     u8 x = 2;
-    scr_put(0, y, to_screen(key), COL_KEY);
+    scr_put(0, y, selected ? CURSOR_CHR : 0x20, COL_KEY);
     while (*txt && x < maxx) {
         scr_put(x, y, to_screen(*txt), color);
         x++;
         txt++;
     }
 }
-#define menu_item(y,k,t,c) put_item((y),(k),(t),(c),PANEL_W)
-#define list_item(y,k,t)   put_item((y),(k),(t),COLOR_WHITE,40)
+#define menu_item(y,s,t,c) put_item((y),(s),(t),(c),PANEL_W)
+#define list_item(y,s,t)   put_item((y),(s),(t),COLOR_WHITE,40)
 
 /* svuota il pannello sinistro sotto il titolo: niente residui */
 static void menu_clear(void)
@@ -519,6 +524,11 @@ static void sfx_gameover(void)
 /* charset custom                                                     */
 /* ================================================================== */
 
+/* freccia del cursore menu (verticalmente centrata) */
+static const unsigned char cursorArrow[8] = {
+    0x40, 0x60, 0x70, 0x78, 0x78, 0x70, 0x60, 0x40
+};
+
 static void install_charset(void)
 {
     u8 t, cell, i, c;
@@ -530,6 +540,10 @@ static void install_charset(void)
     /* font testo: solo i glyph 0x00-0x3F (A-Z, cifre, punteggiatura) */
     for (j = 0; j < 512; j++)
         POKE((u16)(CHR_BASE + j), font_writer[j]);
+
+    /* cursore dei menu: freccia al posto del glyph '<' (mai usato) */
+    for (i = 0; i < 8; i++)
+        POKE((u16)(CHR_BASE + CURSOR_CHR * 8 + i), cursorArrow[i]);
 
     /* blocco solido al glyph 0xE0: case vuote (tutti i bit a 1 =
      * colore casa dal color RAM) */
@@ -704,7 +718,7 @@ static void draw_board(void)
 
     scr_clear();
     scr_puts(0, 0, "ESP32CHESS", COL_TITLE);
-    scr_puts(11, 0, "V18", COL_HINT);  /* marcatore build: se non appare,
+    scr_puts(11, 0, "V19", COL_HINT);  /* marcatore build: se non appare,
                                             sulla C64 gira un .prg vecchio */
 
     if (!emptyBoard)
@@ -1154,6 +1168,63 @@ static u8 joy_poll(void)
         return (u8)(stable & 0x0F);
     }
     return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* selettore di menu a cursore                                         */
+/* ------------------------------------------------------------------ */
+
+/* eventi restituiti da menu_nav */
+#define MENU_SEL    0       /* fire (o RETURN): voce confermata */
+#define MENU_BACK   1       /* '.' o RUN-STOP: indietro          */
+#define MENU_LEFT   2       /* sinistra: pagina indietro         */
+#define MENU_RIGHT  3       /* destra o SPAZIO: pagina avanti    */
+
+typedef void (*menu_draw_t)(u8 idx, u8 selected);
+
+/* cursore su nItems voci (riga y = ys[i]): su/giu muovono con ricircolo
+ * (joystick o tasti CRSR), fire conferma, '.'/RUN-STOP esce, sinistra/
+ * destra tornano al chiamante (pagine). Il chiamante ridisegna la voce i
+ * tramite draw (selected = 1 con cursore, 0 senza). */
+static u8 menu_nav(u8 nItems, const u8 *ys, u8 *sel, menu_draw_t draw)
+{
+    u8 cur = *sel;
+
+    draw(cur, 1);
+    for (;;) {
+        int c;
+        u8 e, nxt;
+
+        if (kbhit()) {
+            c = cgetc();
+            switch (c) {
+                case 0x11: e = JB_DOWN;  break;   /* CRSR giu'  */
+                case 0x91: e = JB_UP;    break;   /* CRSR su    */
+                case 0x1D: e = JB_RIGHT; break;   /* CRSR destra*/
+                case 0x9D: e = JB_LEFT;  break;   /* CRSR sinistra*/
+                case 13: case 10: e = JB_FIRE; break;
+                case ' ':  e = JB_RIGHT; break;   /* SPAZIO = pagina */
+                case 3: case '.': return MENU_BACK;
+                default:  continue;
+            }
+        } else {
+            e = joy_poll();
+            if (!e) continue;
+        }
+
+        if (e & JB_FIRE)  { *sel = cur; return MENU_SEL; }
+        if (e & JB_LEFT)  return MENU_LEFT;
+        if (e & JB_RIGHT) return MENU_RIGHT;
+
+        nxt = cur;
+        if (e & JB_UP)   nxt = (u8)((cur + nItems - 1) % nItems);
+        if (e & JB_DOWN) nxt = (u8)((cur + 1) % nItems);
+        if (nxt != cur) {
+            draw(cur, 0);
+            cur = nxt;
+            draw(cur, 1);
+        }
+    }
 }
 
 static u16 move_from_squares(u8 from, u8 to)
@@ -1611,41 +1682,62 @@ static unsigned char do_undo(void) {
 /* partite famose: replay con l'archivio dell'ESP32                    */
 /* ================================================================== */
 
-/* Sottomenu: 3 pagine da 10 a tutto schermo; 1-9 e 0 selezionano,
- * SPAZIO pagina avanti, '.' o RUN-STOP indietro. Ritorna 0..29 o 0xFF
+/* Sottomenu: 3 pagine da 10 a tutto schermo; il cursore si muove con
+ * su/giu del joystick e si conferma con fire; sinistra/destra (o SPAZIO)
+ * cambiano pagina, '.' o RUN-STOP indietro. Ritorna 0..FAME_N-1 o 0xFF
  * se l'utente ripensa. */
+static u8 famePage;                    /* pagina corrente (per fame_item_draw) */
+
+static void fame_item_draw(u8 i, u8 selected)
+{
+    u8 first = (u8)(famePage * FAME_PER_PAGE);
+
+    if ((u8)(first + i) < FAME_N)
+        list_item((u8)(3 + LIST_STEP * i), selected, fameLabel[first + i]);
+}
+
 static void fame_draw(u8 page)
 {
     u8 i, first = (u8)(page * FAME_PER_PAGE), cnt = FAME_PER_PAGE;
 
     if ((u8)(first + cnt) > FAME_N) cnt = (u8)(FAME_N - first);
-    list_header("PARTITE FAMOSE", "SPAZIO=PAGINA  .=INDIETRO");
+    list_header("PARTITE FAMOSE", "SU/GIU=VOCE  SIN/DES=PAGINA .=INDIETRO");
     scr_put(37, 0, to_screen((char)('1' + page)), COL_HINT);
     scr_put(38, 0, to_screen('/'), COL_HINT);
     scr_put(39, 0, to_screen((char)('0' + FAME_PAGES)), COL_HINT);
     for (i = 0; i < cnt; i++)
-        list_item((u8)(3 + LIST_STEP * i), (char)(i == 9 ? '0' : '1' + i),
-                  fameLabel[first + i]);
+        fame_item_draw(i, 0);
 }
 
 static u8 ask_fame(void)
 {
-    u8 page = 0, sel;
-    int c;
+    static const u8 ys[FAME_PER_PAGE] = { 3, 5, 7, 9, 11, 13, 15, 17, 19, 21 };
+    u8 page = 0, sel = 0, n;
 
+    famePage = 0;
     fame_draw(page);
     for (;;) {
-        c = cgetc();
-        if (c == ' ') {
-            page = (u8)((page + 1) % FAME_PAGES);
-            fame_draw(page);
-            continue;
+        u8 first = (u8)(page * FAME_PER_PAGE);
+
+        n = (u8)(FAME_N - first);
+        if (n > FAME_PER_PAGE) n = FAME_PER_PAGE;
+        if (sel >= n) sel = (u8)(n - 1);
+
+        switch (menu_nav(n, ys, &sel, fame_item_draw)) {
+            case MENU_SEL:
+                return (u8)(first + sel);
+            case MENU_RIGHT:
+                page = (u8)((page + 1) % FAME_PAGES);
+                break;
+            case MENU_LEFT:
+                page = (u8)((page + FAME_PAGES - 1) % FAME_PAGES);
+                break;
+            default:                        /* MENU_BACK */
+                return 0xFF;
         }
-        if (c == 3 || c == '.') return 0xFF;
-        if (c >= '1' && c <= '9')  sel = (u8)(page * FAME_PER_PAGE + (c - '1'));
-        else if (c == '0')         sel = (u8)(page * FAME_PER_PAGE + 9);
-        else continue;
-        if (sel < FAME_N) return sel;
+        famePage = page;
+        sel = 0;
+        fame_draw(page);
     }
 }
 
@@ -1730,22 +1822,25 @@ static u8 replay_loop(u8 idx)
 /* finali: posizioni archiviate, l'umano gioca il lato che vince       */
 /* ================================================================== */
 
-/* Sottomenu finali a tutto schermo: 1..7 selezionano, '.' o RUN-STOP
- * indietro. Ritorna 0..END_COUNT-1 o 0xFF se l'utente ripensa. */
+/* Sottomenu finali a tutto schermo: cursore con su/giu, fire seleziona,
+ * '.' o RUN-STOP indietro. Ritorna 0..END_COUNT-1 o 0xFF se l'utente
+ * ripensa. */
+static void end_item_draw(u8 i, u8 selected)
+{
+    list_item((u8)(3 + LIST_STEP * i), selected, endLabel[i]);
+}
+
 static u8 ask_endgames(void)
 {
-    u8 i;
-    int c;
+    static const u8 ys[END_COUNT] = { 3, 5, 7, 9, 11, 13, 15 };
+    u8 sel = 0, i;
 
-    list_header("FINALI", "VINCI TU  .=INDIETRO");
+    list_header("FINALI", "SU/GIU=VOCE  FIRE=OK  .=INDIETRO");
     for (i = 0; i < END_COUNT; i++)
-        list_item((u8)(3 + LIST_STEP * i), (char)('1' + i), endLabel[i]);
+        end_item_draw(i, 0);
 
-    for (;;) {
-        c = cgetc();
-        if (c == 3 || c == '.') return 0xFF;
-        if (c >= '1' && (u8)(c - '1') < END_COUNT) return (u8)(c - '1');
-    }
+    while (menu_nav(END_COUNT, ys, &sel, end_item_draw) != MENU_SEL) {}
+    return sel;
 }
 
 /* Prepara il finale idx: board locale dai dati generati, END_LOAD
@@ -1885,42 +1980,60 @@ static u8 game_loop(void) {
 /* menu                                                                */
 /* ================================================================== */
 
-static u8 ask_level(void)
+static void lv_draw(u8 i, u8 selected)
 {
     static const char * const lv[4] = { "FACILE", "MEDIO", "DIFFICILE", "ESPERTO" };
-    u8 i;
-    int c;
+
+    menu_item((u8)(4 + i), selected, lv[i],
+              selected ? COLOR_YELLOW : COLOR_WHITE);
+}
+
+static u8 ask_level(void)
+{
+    static const u8 ys[4] = { 4, 5, 6, 7 };
+    u8 sel = level, i;
 
     menu_clear();
     scr_puts(0, 2, "LIVELLO", COL_TITLE);
     for (i = 0; i < 4; i++)
-        menu_item((u8)(4 + i), (char)('1' + i), lv[i], COLOR_WHITE);
-    do { c = cgetc(); } while (c < '1' || c > '4');
-    menu_item((u8)(4 + c - '1'), (char)c, lv[c - '1'], COLOR_YELLOW);  /* scelta */
-    return (u8)(c - '1');
+        lv_draw(i, 0);
+    while (menu_nav(4, ys, &sel, lv_draw) != MENU_SEL) {}
+    return sel;
+}
+
+static void cl_draw(u8 i, u8 selected)
+{
+    static const char * const cl[2] = { "BIANCO", "NERO" };
+
+    menu_item((u8)(12 + i), selected, cl[i],
+              selected ? COLOR_YELLOW : COLOR_WHITE);
 }
 
 static u8 ask_color(void)
 {
-    static const char * const cl[2] = { "BIANCO", "NERO" };
-    u8 i;
-    int c;
+    static const u8 ys[2] = { 12, 13 };
+    u8 sel = humanColor, i;
 
     scr_puts(0, 10, "COLORE", COL_TITLE);
     for (i = 0; i < 2; i++)
-        menu_item((u8)(12 + i), (char)('1' + i), cl[i], COLOR_WHITE);
-    do { c = cgetc(); } while (c < '1' || c > '2');
-    menu_item((u8)(12 + c - '1'), (char)c, cl[c - '1'], COLOR_YELLOW);
-    return (u8)(c - '1');
+        cl_draw(i, 0);
+    while (menu_nav(2, ys, &sel, cl_draw) != MENU_SEL) {}
+    return sel;
 }
 
 /* menu principale nel pannello (max 13 colonne) */
-static void draw_main_menu(void)
+static void main_draw(u8 i, u8 selected)
 {
-    menu_item(3, '1', "PARTITE", COLOR_WHITE);
-    scr_puts(2, 4, "FAMOSE", COLOR_WHITE);
-    menu_item(6, '2', "GIOCA",   COLOR_WHITE);
-    menu_item(8, '3', "FINALI",  COLOR_WHITE);
+    u8 c = selected ? COLOR_YELLOW : COLOR_WHITE;
+
+    if (i == 0) {
+        menu_item(3, selected, "PARTITE", c);
+        scr_puts(2, 4, "FAMOSE", c);
+    } else if (i == 1) {
+        menu_item(6, selected, "GIOCA", c);
+    } else {
+        menu_item(8, selected, "FINALI", c);
+    }
 }
 
 /* scacchiera vuota + menu: stessa schermata al primo giro (prima del flip
@@ -1930,15 +2043,17 @@ static void show_menu_screen(void)
     emptyBoard = 1;
     draw_board();
     emptyBoard = 0;
-    draw_main_menu();
+    main_draw(0, 0);
+    main_draw(1, 0);
+    main_draw(2, 0);
 }
 
 /* ================================================================== */
 
 int main(void)
 {
-    u8 rc, first;
-    int c;
+    static const u8 mainYs[3] = { 3, 6, 8 };
+    u8 rc, first, menuSel;
 
     POKE(0xD020, COLOR_BLACK);               /* bordo */
     POKE(0xD021, COLOR_BLACK);               /* sfondo */
@@ -1966,14 +2081,15 @@ int main(void)
     POKE(0xD018, 0x13);                      /* schermo $8400, charset $8800 */
 
     first = 1;
+    menuSel = 0;                     /* il cursore resta dove l'hai lasciato */
     for (;;) {
         u8 choice;
 
         if (!first) show_menu_screen();
         first = 0;
 
-        do { c = cgetc(); } while (c < '1' || c > '3');
-        choice = (u8)(c - '1');
+        while (menu_nav(3, mainYs, &menuSel, main_draw) != MENU_SEL) {}
+        choice = menuSel;
 
         if (choice == 0) {                     /* partite famose */
             u8 idx = ask_fame();

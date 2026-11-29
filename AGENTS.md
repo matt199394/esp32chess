@@ -18,6 +18,8 @@ c64esp32cart), il **C64 fa solo da UI** (scacchiera, tastiera, testo, suoni).
   con le forme dei pezzi di "Don's Gambit" (estratte da dongambit.png:
   neri solidi, bianchi a contorno), pannello sinistro, effetti sonori SID,
   joystick port 2,
+  menu a cursore (freccia laterale, su/giu joystick, fire = seleziona;
+  tasti CRSR e RETURN come equivalente tastiera, '.' = indietro),
   doppio timer (giocatore/AI), mossa del giocatore mostrata subito (snapshot/restore),
   avviso "SCACCO!" (rosso = sei sotto scacco, giallo = hai dato scacco),
   cronologia mosse a schermo + undo con `u`, fine partita con N = menu principale
