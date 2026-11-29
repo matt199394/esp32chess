@@ -655,13 +655,15 @@ static void apply_move_local(u16 m) {
             lboard[(u8)(to - 2)] = EMPTY;
         }
     } else if (pt == KING && PT(lboard[to]) == ROOK && PC(lboard[to]) == pc) {
-        /* 960: il re arriva sulla colonna g/c e la torre lo scavalca */
+        /* 960: il re arriva sulla colonna g/c e la torre lo scavalca;
+         * la torre si sposta prima del re perche' kt puo' coincidere
+         * con to (torre che parte dalla colonna c/g) */
         u8 wing = (u8)((to & 7) > (from & 7));
         u8 kt = (u8)((from & 0x70) | (wing ? 6 : 2));
         u8 rt = (u8)((from & 0x70) | (wing ? 5 : 3));
+        lboard[to] = EMPTY;
         lboard[kt] = MAKE_PIECE(KING, pc);
         lboard[rt] = MAKE_PIECE(ROOK, pc);
-        lboard[to] = EMPTY;
     }
 
     lside ^= 1;
@@ -741,7 +743,7 @@ static void draw_board(void)
 
     scr_clear();
     scr_puts(0, 0, "ESP32CHESS", COL_TITLE);
-    scr_puts(11, 0, "V20", COL_HINT);  /* marcatore build: se non appare,
+    scr_puts(11, 0, "V21", COL_HINT);  /* marcatore build: se non appare,
                                             sulla C64 gira un .prg vecchio */
 
     if (!emptyBoard)
@@ -1785,18 +1787,50 @@ static u8 ask_fame(void)
     }
 }
 
-/* nome della partita sotto il titolo: pannello largo 12 caratteri (la
- * colonna 12 resta vuota e la scacchiera parte dalla 14) */
+/* nome della partita sotto il titolo: due righe (MOVE_ROW e la
+ * successiva), 13 caratteri per riga; si spezza su '-' o ' ' solo se
+ * entrambe le meta' entrano, altrimenti taglio secco a 13 (nessun nome
+ * viene troncato fino a 26 caratteri) */
 static void fame_show_name(u8 idx)
 {
-    char buf[13];
+    char l1[14], l2[14];
     const char *s = fameLabel[idx];
-    u8 i;
+    u8 len = 0, i, bi, bscore;
 
-    for (i = 0; i < 12 && s[i]; i++) buf[i] = s[i];
-    buf[i] = 0;
+    while (s[len]) len++;
     scr_blank(0, MOVE_ROW, PANEL_W, COLOR_BLACK);
-    scr_puts(0, MOVE_ROW, buf, COL_TITLE);
+    scr_blank(0, (u8)(MOVE_ROW + 1), PANEL_W, COLOR_BLACK);
+
+    if (len <= 13) {
+        scr_puts(0, MOVE_ROW, s, COL_TITLE);
+        return;
+    }
+
+    bi = 0xFF;
+    bscore = 0xFF;
+    for (i = 0; i < 13; i++) {
+        u8 a, b, sc;
+        if (s[i] != '-' && s[i] != ' ') continue;
+        b = (u8)(len - i - 1);
+        if (b > 13) continue;
+        a = (u8)(i + 1);
+        sc = (u8)(a > b ? a - b : b - a);
+        if (sc < bscore) { bscore = sc; bi = i; }
+    }
+    if (bi != 0xFF) {
+        u8 n1 = (u8)(bi + 1);
+        for (i = 0; i < n1; i++) l1[i] = s[i];
+        l1[n1] = 0;
+        for (i = 0; i < 13 && s[bi + 1 + i]; i++) l2[i] = s[bi + 1 + i];
+        l2[i] = 0;
+    } else {
+        for (i = 0; i < 13; i++) l1[i] = s[i];
+        l1[13] = 0;
+        for (i = 0; i < 13 && s[13 + i]; i++) l2[i] = s[13 + i];
+        l2[i] = 0;
+    }
+    scr_puts(0, MOVE_ROW, l1, COL_TITLE);
+    scr_puts(0, (u8)(MOVE_ROW + 1), l2, COL_TITLE);
 }
 
 /* evento nel replay: 1 = avanti (joystick destra / CRSR), 2 = indietro
@@ -1887,10 +1921,15 @@ static u8 replay_loop(u8 idx)
             }
         } else {
             /* indietro di una semimossa: ricarica la partita e riapplica
-             * k-1 mosse in silenzio (niente suoni né ridisegni parziali) */
+             * k-1 mosse in silenzio, poi ridisegna SOLO le case toccate
+             * dalla semimossa ritratta (niente ridisegno completo) */
             u16 i;
+            u16 mLast;
+            u8 redraw[6];
+            u8 rn = 0;
             u8 lastFlags = 0;
 
+            mLast = hist[k - 1];
             if (comm_tx_byte(CMD_FAME_LOAD) != 0 || comm_tx_byte(idx) != 0) {
                 link_error(); return 0;
             }
@@ -1922,8 +1961,29 @@ static u8 replay_loop(u8 idx)
             }
             checkFlag = (u8)(lastFlags & F_CHECK);
             drawNote = (u8)((lastFlags & F_DRAW50) ? 1 : (lastFlags & F_DRAWREP) ? 2 : 0);
-            draw_board();
-            fame_show_name(idx);
+            /* case toccate dalla semimossa ritratta: la board locale e'
+             * ora nello stato precedente alla mossa, quindi la decodifica
+             * arrocco vede torre e re come prima che fosse giocata; h1/h2
+             * puntano gia' all'ultima mossa riapplicata */
+            {
+                u8 from = M_FROM(mLast), to = M_TO(mLast);
+                u8 p = lboard[from], t = PT(p), pc = PC(p);
+
+                redraw[rn++] = from;
+                redraw[rn++] = to;
+                if (t == KING && ((u8)(to - from) == 2 || (u8)(from - to) == 2)) {
+                    if (to > from) { redraw[rn++] = (u8)(to + 1); redraw[rn++] = (u8)(to - 1); }
+                    else           { redraw[rn++] = (u8)(to - 2); redraw[rn++] = (u8)(to + 1); }
+                } else if (t == KING && PT(lboard[to]) == ROOK && PC(lboard[to]) == pc) {
+                    u8 wing = (u8)((to & 7) > (from & 7));
+                    redraw[rn++] = to;                            /* casa torre */
+                    redraw[rn++] = (u8)((from & 0x70) | (wing ? 5 : 3));
+                    redraw[rn++] = (u8)((from & 0x70) | (wing ? 6 : 2));
+                } else if (t == PAWN && lboard[to] == EMPTY && (to & 7) != (from & 7)) {
+                    redraw[rn++] = (u8)(to + (pc == WHITE ? -16 : 16));      /* ep */
+                }
+            }
+            for (i = 0; i < rn; i++) draw_square(redraw[i]);
             show_history();
             show_check_note();
             k--;

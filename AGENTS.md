@@ -25,8 +25,10 @@ c64esp32cart), il **C64 fa solo da UI** (scacchiera, tastiera, testo, suoni).
   mostrata subito (snapshot/restore),
   avviso "SCACCO!" (rosso = sei sotto scacco, giallo = hai dato scacco),
   cronologia mosse a schermo + undo con `u`, replay manuale delle partite
-  famose (joystick destra = avanti, sinistra = indietro, nome della partita
-  sotto il titolo), partite Chess960 con arrocco completo FIDE,
+  famose (joystick destra = avanti, sinistra = indietro; il rewind
+  ridisegna solo le case toccate dalla semimossa ritratta; nome della
+  partita su due righe sotto il titolo), partite Chess960 con arrocco
+  completo FIDE,
   e uscita SOLO con `Q` = menu principale (in qualunque momento della
   partita e sul risultato; il tasto N non esiste piu').
 - **NOTA** patte reclamabili (50 halfmove, triplica ripetizione) NON chiudono
@@ -109,6 +111,16 @@ tools/vice_test_timeout.py  esegue test_timeout.prg in x64sc, controlla il bordo
    da `setup_castling()`, chiamata anche da `new_game()` (posizione standard).
    Il motore 960 è validato con perft incrociato C/Python su layout critici
    (re su b1/c1/e1/g1) oltre al perft standard.
+8. **Arrocco 960: collisioni tra le case di re e torre** (bug re/regina che
+   sparivano + "PATTA" al posto del matto): in `make_move`/`unmake_move`
+   le case `to` (= casa della torre), `kingTo` (colonna c/g) e `rookTo`
+   (colonna d/f) possono sovrapporsi a coppie quando la torre parte dalla
+   colonna c/f (torre ferma: `rookTo == rookFrom`) o da quella di atterraggio
+   del re (`kingTo == rookFrom`). Ordine obbligatorio in `make_move`: liberare
+   `to`, azzerare `rookFrom` solo se diverso da `to`, piazzare torre e re;
+   in `unmake_move` non azzerare `rookTo` se coincide con `rookFrom` o `from`.
+   Stesso ordine in `apply_move_local()` sulla UI. Validato con self-play
+   (make/unmake round-trip + posKey incrementale) e perft standard 1-5.
 
 ## Insidie già pagate (non reintrodurle)
 

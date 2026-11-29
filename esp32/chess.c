@@ -753,20 +753,21 @@ static void make_move(u16 m)
     if (t == KING) {
         if (u->rookFrom != 0xFF) {
             r = MAKE_PIECE(ROOK, c);
-            /* il re non resta sulla casa della torre: va a destinazione
-             * (in codifica 960 to != kingTo) */
+            /* in 960 le case to (= casa della torre), kingTo (colonna
+             * c/g) e rookTo (colonna d/f) possono sovrapporsi a coppie:
+             * prima si libera la casa della torre, poi si sposta la
+             * torre, infine atterra il re */
             board[to] = 0;
-            key_piece(to, pc);
-            evalWhite = (s16)(evalWhite - pval(pc, to));
-            board[kingTo] = pc;
-            key_piece(kingTo, pc);
-            evalWhite = (s16)(evalWhite + pval(pc, kingTo));
-            kingSq[c] = kingTo;
-            board[u->rookFrom] = 0;
+            if (u->rookFrom != to) board[u->rookFrom] = 0;
             board[u->rookTo] = r;
+            board[kingTo] = pc;
+            kingSq[c] = kingTo;
             key_piece(u->rookFrom, r);
             key_piece(u->rookTo, r);
             evalWhite = (s16)(evalWhite + pval(r, u->rookTo) - pval(r, u->rookFrom));
+            key_piece(to, pc);
+            key_piece(kingTo, pc);
+            evalWhite = (s16)(evalWhite - pval(pc, to) + pval(pc, kingTo));
         } else {
             kingSq[c] = to;
         }
@@ -806,7 +807,11 @@ static void unmake_move(u16 m)
     if (u->rookFrom != 0xFF) {            /* arrocco */
         if (u->kingTo != from) board[u->kingTo] = 0;
         board[u->rookFrom] = MAKE_PIECE(ROOK, side);
-        if (u->rookTo != from) board[u->rookTo] = 0;
+        /* in 960 rookTo puo' coincidere con rookFrom (torre sulla
+         * colonna c/f: non si muove) oppure con from (re che parte
+         * dalla colonna d): in entrambi i casi non va azzerata */
+        if (u->rookTo != from && u->rookTo != u->rookFrom)
+            board[u->rookTo] = 0;
     }
     if (PT(u->moved) == KING) kingSq[PC(u->moved)] = from;
 

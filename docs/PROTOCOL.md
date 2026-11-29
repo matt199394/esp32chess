@@ -138,8 +138,10 @@ generate e validate da `tools/pgn2moves.c`, una per volta:
    (o CRSR) = una semimossa avanti, sinistra = una indietro (l'ESP32
    ricarica la partita con `FAME_LOAD` e riapplica le semimosse precedenti
    in silenzio); l'ESP32 risponde `MOVED` + flags + mossa lo/hi, così il
-   C64 disegna solo le case toccate e calcola la SAN locale. Il nome della
-   partita è mostrato sotto il titolo;
+   C64 disegna solo le case toccate e calcola la SAN locale. Nel rewind il
+   C64 ridisegna solo le case toccate dalla semimossa ritratta. Il nome
+   della partita è mostrato sotto il titolo su due righe (13 caratteri per
+   riga, spezzato su `-`/spazio quando possibile);
 3. dopo l'ultima semimossa un ulteriore "avanti" chiude con
    `GAME_OVER` reason 0 e il risultato storico. La UI esce dal replay verso
    il menu con `QUIT`.
