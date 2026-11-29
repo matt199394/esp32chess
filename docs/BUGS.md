@@ -921,3 +921,43 @@ di finali che l'umano può vincere in un numero minimo di mosse).
 
 - Build cc65 pulita (solo i soliti 4 warning di pointer-signedness);
   BSS fino a $705C, sotto $8400; chessui.prg 22414 byte.
+
+## Sessione 18 — Arrocco dell'AI: re su h8 e torre sparita; riga del titolo sporca (V21 → V22)
+
+### Problemi (segnalati dopo una partita su hardware)
+
+1. **Partita classica: l'arrocco dell'AI lasciava il re su h8 e cancellava
+   la torre.** Il motore manda l'arrocco in forma nativa 960 "re -> casa
+   della propria torre" (e8->h8); `apply_move_local()` controllava
+   `PT(lboard[to]) == ROOK` DOPO aver scritto il re su `lboard[to]`, quindi
+   il ramo non scattava mai e la mossa veniva applicata come passo normale
+   del re (che "mangia" la propria torre). L'arrocco dell'umano sembrava
+   funzionare perche' la UI applica localmente la forma +-2 digitata col
+   cursore (ramo geometrico, sempre corretto).
+2. **Caratteri casuali sulla riga del titolo in tutte le schermate.**
+   Lo schermo sta a $8400 e il charset a $8800, ma il linker non lo sa:
+   BSS/dati che sforano $8400 finiscono esattamente sulla riga 0 (e sopra
+   $8800 corrompono i glyph), senza alcun errore di build. A V18 il BSS
+   finiva a $705C; V19-V21 hanno aggiunto ~3KB di codice.
+
+### Cosa è stato fatto
+
+- `apply_move_local()`: letto `cap = lboard[to]` PRIMA di sovrascriverlo e
+  usato quello per la decodifica "re prende la torre"; riordinato lo
+  spostamento torre/re per le collisioni di colonna c/g (come gia' fatto
+  per `make_move`/`unmake_move` nella V21).
+- **Schermo e charset spostati in banca VIC 3**: schermo $C400, charset
+  $C800 (`SCR_BASE`/`CHR_BASE` + `$DD00` banca 3). $C000-$CFFF e' RAM
+  libera (non decodificabile dalle cartucce); il BSS ora puo' crescere fino
+  a $9000, dove il linker misura lo stack: un eventuale sforamento diventa
+  un ERRORE DI BUILD, non piu' corruzione silenziosa dello schermo.
+- Marcatore di build: **V22**.
+
+### Verifica
+
+- Perft standard 1-5 e perft 960 C/Python invariati (il motore non e'
+  stato toccato in V22; la fix V21 del motore era gia' validata con
+  self-play ASan/UBSan a 1400 partite).
+- Build cc65 e prova su hardware/VICE da fare lato utente; confermare il
+  marcatore V21->V22 nel titolo e controllare `chessui.map`
+  (`__BSS_RUN__` + `__BSS_SIZE__` deve restare sotto $9000).
