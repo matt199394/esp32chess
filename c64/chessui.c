@@ -1335,12 +1335,11 @@ static u16 get_human_move(void)
 
         if (kbhit()) {
             c = cgetc();
+            if (c == 'u' || c == 'U') return MOVE_UNDO;   /* undo immediato */
             if (c == 13 || c == 10) {
                 u16 mv;
                 if (klen == 0) continue;
                 kb[klen] = 0;
-                if (klen == 1 && (kb[0] == 'u' || kb[0] == 'U'))
-                    return MOVE_UNDO;
                 mv = parse_local(kb);
                 if (mv != MOVE_NONE) return mv;
                 put_msg("MOSSA ERRATA", COLOR_LIGHTRED);
