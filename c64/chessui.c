@@ -392,6 +392,7 @@ static u8 to_screen(char c)
         case ',': return 0x2C;
         case '/': return 0x2F;
         case '=': return 0x1F;
+        case '+': return 0x2B;
         case '!': return 0x21;
         case '(': return 0x28;
         case ')': return 0x29;
@@ -551,11 +552,11 @@ static const unsigned char cursorArrow[8] = {
     0x40, 0x60, 0x70, 0x78, 0x78, 0x70, 0x60, 0x40
 };
 
-/* freccia del marcatore di scacco: sostituisce il glifo '+' (mai usato
- * altrove nei testi: il '+' di scacco segue la mossa dell'AI e compare
- * nelle soluzioni degli esercizi) */
-static const unsigned char checkArrow[8] = {
-    0x02, 0x06, 0x0E, 0x1E, 0x1E, 0x0E, 0x06, 0x02
+/* freccia dei suggerimenti: sostituisce il glifo 0x1F, cioè il '+' grande
+ * a 8 pixel con cui to_screen('=') disegna gli '=' dei testi "u=undo",
+ * "Q=MENU" e dei footer dei menu */
+static const unsigned char hintArrow[8] = {
+    0x00, 0x00, 0x10, 0x18, 0x7C, 0x18, 0x10, 0x00
 };
 
 static void install_charset(void)
@@ -574,9 +575,10 @@ static void install_charset(void)
     for (i = 0; i < 8; i++)
         POKE((u16)(CHR_BASE + CURSOR_CHR * 8 + i), cursorArrow[i]);
 
-    /* marcatore di scacco: freccia al posto del glifo '+' */
+    /* suggerimenti: freccia al posto del glifo '=' (il '+' grande a 8
+     * pixel di "u=undo", "Q=MENU" e dei footer dei menu) */
     for (i = 0; i < 8; i++)
-        POKE((u16)(CHR_BASE + 0x2B * 8 + i), checkArrow[i]);
+        POKE((u16)(CHR_BASE + 0x1F * 8 + i), hintArrow[i]);
 
     /* blocco solido al glyph 0xE0: case vuote (tutti i bit a 1 =
      * colore casa dal color RAM) */
@@ -1211,43 +1213,73 @@ static u8 joy_read_raw(void)
     return p2 ? p2 : p1;   /* 1 = premuto */
 }
 
+/* stato interno di joy_poll a livello di file: joy_reset() lo riporta a
+ * riposo dopo un'attesa di rilascio, altrimenti stable/holdT0 conservano
+ * lo stato "tenuto" e l'auto-repeat riparte subito */
+static u8 joyStable = 0;        /* ultimo stato stabile (debounced) */
+static u8 joyCand = 0;          /* stato in stabilizzazione */
+static u8 joyCandCnt = 0;
+static u8 joyPrev = 0;
+static u32 joyLastTick = 0;
+static u32 joyHoldT0 = 0;       /* inizio della tenuta dello stato stabile */
+static u32 joyLastRep = 0;      /* ultimo auto-repeat */
+
+static void joy_reset(void)
+{
+    joyStable = joyCand = joyCandCnt = joyPrev = 0;
+    joyLastTick = joyHoldT0 = joyLastRep = (u32)clock();
+}
+
+/* attende il rilascio fisico dei bottoni in mask con debounce a jiffy:
+ * servono REL_JIFFY jiffy consecutivi con nessun bottone premuto (il
+ * rimbalzo produce letture a intermittenza anche col bastone fermo) */
+#define REL_JIFFY 4
+static void joy_wait_release(u8 mask)
+{
+    u8 cnt = 0;
+    u32 last = (u32)clock();
+    for (;;) {
+        u32 now = (u32)clock();
+        if (now != last) {
+            last = now;
+            if (joy_read_raw() & mask) cnt = 0;
+            else if (cnt < REL_JIFFY) cnt++;
+            if (cnt >= REL_JIFFY) break;
+        }
+    }
+    joy_reset();
+}
+
 static u8 joy_poll(void)
 {
-    static u8 stable = 0;       /* ultimo stato stabile (debounced) */
-    static u8 cand = 0;         /* stato in stabilizzazione */
-    static u8 candCnt = 0;
-    static u8 prev = 0;
-    static u32 lastTick = 0;
-    static u32 holdT0 = 0;      /* inizio della tenuta dello stato stabile */
-    static u32 lastRep = 0;     /* ultimo auto-repeat */
     u32 now = (u32)clock();
     u8 raw = joy_read_raw();
     u8 e;
 
-    if (raw != cand) {
-        cand = raw;
-        candCnt = 0;
+    if (raw != joyCand) {
+        joyCand = raw;
+        joyCandCnt = 0;
     }
-    if (now != lastTick) {
-        lastTick = now;
-        if (candCnt < 2) candCnt++;
-        if (candCnt == 2 && stable != cand) {
-            stable = cand;      /* nuovo stato stabile: reset del repeat */
-            holdT0 = now;
-            lastRep = now;
+    if (now != joyLastTick) {
+        joyLastTick = now;
+        if (joyCandCnt < 2) joyCandCnt++;
+        if (joyCandCnt == 2 && joyStable != joyCand) {
+            joyStable = joyCand;    /* nuovo stato stabile: reset del repeat */
+            joyHoldT0 = now;
+            joyLastRep = now;
         }
     }
 
-    e = (u8)(stable & (stable ^ prev));   /* press: nuovo evento */
-    prev = stable;
+    e = (u8)(joyStable & (joyStable ^ joyPrev));  /* press: nuovo evento */
+    joyPrev = joyStable;
     if (e) return e;
 
     /* auto-repeat delle direzioni se tenute (non con il fire premuto):
      * dopo ~1/4 s di tenuta, un passo ogni ~2 jiffy */
-    if (!(stable & JB_FIRE) && (stable & 0x0F) &&
-        now - holdT0 > 15 && now - lastRep >= 2) {
-        lastRep = now;
-        return (u8)(stable & 0x0F);
+    if (!(joyStable & JB_FIRE) && (joyStable & 0x0F) &&
+        now - joyHoldT0 > 15 && now - joyLastRep >= 2) {
+        joyLastRep = now;
+        return (u8)(joyStable & 0x0F);
     }
     return 0;
 }
@@ -1293,9 +1325,11 @@ static u8 menu_nav(u8 nItems, const u8 *ys, u8 *sel, menu_draw_t draw)
             e = joy_poll();
             if (!e) continue;
             if (e & (JB_LEFT | JB_RIGHT)) {
-                /* cambio pagina: attende il rilascio del joystick, altrimenti
-                 * l'auto-repeat fa saltare piu' pagine con una sola pressa */
-                while (joy_read_raw() & (JB_LEFT | JB_RIGHT)) ;
+                /* cambio pagina: attende il rilascio reale (debounced) e
+                 * azzera lo stato di joy_poll: il rimbalzo fa leggere 0
+                 * col bastone ancora tenuto e l'auto-repeat, partendo da
+                 * stable/holdT0 vecchi, risparmierebbe altre pagine */
+                joy_wait_release((u8)(JB_LEFT | JB_RIGHT));
             }
         }
 
