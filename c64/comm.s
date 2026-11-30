@@ -41,9 +41,7 @@ JIF_LO = $a2                   ; byte basso del jiffy clock (60 Hz)
 
 _comm_rx_head:  .res 1          ; indice di scrittura (produttore: NMI)
 _comm_rx_tail:  .res 1          ; indice di lettura  (consumatore: main)
-_comm_rx_buf:   .res 32         ; ring buffer (capienza 31: assorbe BEST_MOVE 7
-                                ; byte + risposte stale accumulate dopo un ack
-                                ; perso, senza mandare in overflow)
+_comm_rx_buf:   .res 16         ; ring buffer (capienza 15: assorbe BEST_MOVE 7 byte)
 _comm_rx_ovf:   .res 1          ; 1 = un byte e' stato scartato (buffer pieno):
                                 ; il flusso e' sfasato, il consumatore deve
                                 ; resincronizzare invece di fidarsi
@@ -172,7 +170,7 @@ _comm_rx_byte:
         lda _comm_rx_tail
         clc
         adc #1
-        and #31
+        and #15
         sta _comm_rx_tail
         lda _comm_rx_tmp
         ldx #0
@@ -204,7 +202,7 @@ _comm_rx_poll:
         lda _comm_rx_tail
         clc
         adc #1
-        and #31
+        and #15
         sta _comm_rx_tail
         lda _comm_rx_tmp
         ldx #0
@@ -243,7 +241,7 @@ comm_nmi:
         lda _comm_rx_head
         clc
         adc #1
-        and #31
+        and #15
         cmp _comm_rx_tail
         beq @full                       ; buffer pieno: scarta il byte
         sta _comm_rx_head               ; aggiorna head
