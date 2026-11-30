@@ -42,6 +42,9 @@ JIF_LO = $a2                   ; byte basso del jiffy clock (60 Hz)
 _comm_rx_head:  .res 1          ; indice di scrittura (produttore: NMI)
 _comm_rx_tail:  .res 1          ; indice di lettura  (consumatore: main)
 _comm_rx_buf:   .res 16         ; ring buffer (capienza 15: assorbe BEST_MOVE 7 byte)
+_comm_rx_ovf:   .res 1          ; 1 = un byte e' stato scartato (buffer pieno):
+                                ; il flusso e' sfasato, il consumatore deve
+                                ; resincronizzare invece di fidarsi
 _comm_tx_tmp:   .res 1
 _comm_rx_tmp:   .res 1
 _rx_tmo:        .res 2          ; timeout, in jiffies (1/60 s)
@@ -62,6 +65,7 @@ _comm_install:
         lda #0
         sta _comm_rx_head
         sta _comm_rx_tail
+        sta _comm_rx_ovf
         cli
         rts
 
@@ -128,7 +132,15 @@ _comm_rx_byte:
         lda #0
         sta _rx_cnt
         sta _rx_cnt+1
-@wait:  lda _comm_rx_head
+@wait:  lda _comm_rx_ovf                ; un byte perso in volo? Il flusso
+        beq @ok                         ; e' gia' sfasato: meglio un errore
+        jsr _comm_rx_flush              ; subito (-> recover_link) che leggere
+        lda #0                          ; byte ormai disallineati
+        sta _comm_rx_ovf
+        lda #$ff
+        ldx #$ff
+        rts
+@ok:    lda _comm_rx_head
         cmp _comm_rx_tail
         bne @got
         lda _rx_tmo
@@ -173,7 +185,15 @@ _comm_rx_byte:
 ;   durante la finestra di timeout (causa di LINK ERROR sporadici).
 ; ---------------------------------------------------------------------------
 _comm_rx_poll:
-        lda _comm_rx_head
+        lda _comm_rx_ovf                ; come in comm_rx_byte: overflow =
+        beq @ok                         ; errore immediato, non byte vecchi
+        jsr _comm_rx_flush
+        lda #0
+        sta _comm_rx_ovf
+        lda #$ff
+        ldx #$ff
+        rts
+@ok:    lda _comm_rx_head
         cmp _comm_rx_tail
         beq @empty
         ldx _comm_rx_tail
@@ -230,7 +250,9 @@ comm_nmi:
         jmp @done
 @full:
         lda $df00                       ; legge e scarta
-@done:
+        lda #1                          ; byte perso: marca l'overflow cosi'
+        sta _comm_rx_ovf                ; il consumatore resincronizza invece
+@done:                                  ; di restare sfasato in silenzio
         pla                             ; ripristina Y
         tay
         pla                             ; ripristina X

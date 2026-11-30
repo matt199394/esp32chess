@@ -191,6 +191,15 @@ tools/vice_test_timeout.py  esegue test_timeout.prg in x64sc, controlla il bordo
    comunicazione $DE00/$DF00+NMI non dipende da /EXROM. Utile per
    discriminare i reset spontanei del C64: se il blu fisso persiste anche
    da SD, la via stub/EPROM non c'entra (alimentazione/contatti).
+14. **Gli errori di link non fanno MAI uscire dal programma**: tornano al
+   menu (`replay_loop`/`game_loop` restituiscono 2, `main` fa `continue`
+   con `exActive = 0xFF`). Prima così un errore di link portava al
+   `return` da `main` → `_exit` di cc65 → ritorno silenzioso al BASIC
+   (schermata BASIC intatta = era quello, NON un reset del C64). Inoltre
+   l'overflow del ring buffer NMI ora è un errore DETETTATO
+   (`_comm_rx_ovf` in `comm.s`: `comm_rx_byte`/`comm_rx_poll` ritornano
+   -1 e si resincronizza) invece di scartare byte in silenzio e
+   sfasare il protocollo.
 
 ## Insidie già pagate (non reintrodurle)
 

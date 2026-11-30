@@ -1867,7 +1867,7 @@ static unsigned char recover_link(void) {
     return 0;
 }
 
-/* Ritorna 0 ok, 1 se il collegamento e' morto (game_loop deve uscire). */
+/* Ritorna 0 ok, 1 se il collegamento e' morto (game_loop torna al menu). */
 static unsigned char do_undo(void) {
     u16 i;
     u8 r, f, sq;
@@ -2070,7 +2070,7 @@ static u8 replay_loop(u8 idx)
 
     drain_link();
     if (comm_tx_byte(CMD_FAME_LOAD) != 0 || comm_tx_byte(idx) != 0) {
-        link_error(); return 0;
+        link_error(); return 2;
     }
     (void)wait_ack();
     /* n lo + n hi: il conteggio vero lo tiene k */
@@ -2088,14 +2088,14 @@ static u8 replay_loop(u8 idx)
         if (ev == 2 && k == 0) continue;    /* indietro all'inizio: niente */
 
         if (ev == 1) {
-            if (comm_tx_byte(CMD_FAME_NEXT) != 0) { link_error(); return 0; }
+            if (comm_tx_byte(CMD_FAME_NEXT) != 0) { link_error(); return 2; }
             b = comm_rx_byte(RX_TIMEOUT_CMD);
             if (b == RSP_MOVED) {
                 int f = comm_rx_byte(RX_TIMEOUT_BYTE);
                 int mlo = comm_rx_byte(RX_TIMEOUT_BYTE);
                 int mhi = comm_rx_byte(RX_TIMEOUT_BYTE);
                 u16 m;
-                if (f < 0 || mlo < 0 || mhi < 0) { link_error(); return 0; }
+                if (f < 0 || mlo < 0 || mhi < 0) { link_error(); return 2; }
                 m = (u16)(mlo | ((u16)mhi << 8));
                 san_of_move(m, pendSan);        /* board PRIMA della mossa */
                 ui_apply_move(m);
@@ -2108,11 +2108,11 @@ static u8 replay_loop(u8 idx)
                 k++;
             } else if (b == RSP_GAME_OVER) {
                 unsigned char reason, winner;
-                if (!read_over_tail(&reason, &winner)) return 0;
+                if (!read_over_tail(&reason, &winner)) return 2;
                 show_game_over(reason, winner);  /* reason 0 = risultato storico */
                 return 1;                        /* Q premuto: menu */
             } else {
-                link_error(); return 0;
+                link_error(); return 2;
             }
         } else {
             /* indietro di una semimossa: ricarica la partita e riapplica
@@ -2126,11 +2126,11 @@ static u8 replay_loop(u8 idx)
 
             mLast = hist[k - 1];
             if (comm_tx_byte(CMD_FAME_LOAD) != 0 || comm_tx_byte(idx) != 0) {
-                link_error(); return 0;
+                link_error(); return 2;
             }
             (void)wait_ack();
-            b = comm_rx_byte(RX_TIMEOUT_BYTE); if (b < 0) { link_error(); return 0; }
-            b = comm_rx_byte(RX_TIMEOUT_BYTE); if (b < 0) { link_error(); return 0; }
+            b = comm_rx_byte(RX_TIMEOUT_BYTE); if (b < 0) { link_error(); return 2; }
+            b = comm_rx_byte(RX_TIMEOUT_BYTE); if (b < 0) { link_error(); return 2; }
             histN = 0;
             new_board_local();
             h1 = h2 = 0xFF;
@@ -2139,13 +2139,13 @@ static u8 replay_loop(u8 idx)
             for (i = 0; i + 1 < k; i++) {
                 int f, mlo, mhi;
                 u16 m;
-                if (comm_tx_byte(CMD_FAME_NEXT) != 0) { link_error(); return 0; }
+                if (comm_tx_byte(CMD_FAME_NEXT) != 0) { link_error(); return 2; }
                 b = comm_rx_byte(RX_TIMEOUT_CMD);
-                if (b != RSP_MOVED) { link_error(); return 0; }
+                if (b != RSP_MOVED) { link_error(); return 2; }
                 f = comm_rx_byte(RX_TIMEOUT_BYTE);
                 mlo = comm_rx_byte(RX_TIMEOUT_BYTE);
                 mhi = comm_rx_byte(RX_TIMEOUT_BYTE);
-                if (f < 0 || mlo < 0 || mhi < 0) { link_error(); return 0; }
+                if (f < 0 || mlo < 0 || mhi < 0) { link_error(); return 2; }
                 m = (u16)(mlo | ((u16)mhi << 8));
                 san_of_move(m, pendSan);
                 apply_move_local(m);
@@ -2400,7 +2400,7 @@ static u8 game_loop(void) {
             return 2;
         }
         if (m == MOVE_UNDO) {                 /* 'u': annulla l'ultimo turno */
-            if (do_undo()) return 0;
+            if (do_undo()) return 2;
             continue;
         }
         if (m == MOVE_SOL) {                  /* 'v': soluzione dell'esercizio */
@@ -2422,7 +2422,7 @@ static u8 game_loop(void) {
         ui_apply_move(m);          /* mossa del giocatore visibile subito */
         comm_rx_flush();
         if (send_move(m) != 0) {   /* l'ESP32 non ha confermato: resync */
-            if (!recover_link()) return 0;
+            if (!recover_link()) return 2;
             continue;
         }
 
@@ -2435,7 +2435,7 @@ static u8 game_loop(void) {
         if (rsp == RSP_MOVED) {
             int f = comm_rx_byte(RX_TIMEOUT_BYTE);
             if (f < 0) {
-                if (!recover_link()) return 0;
+                if (!recover_link()) return 2;
                 continue;
             }
             if (f & F_CHECK) {                /* la tua mossa ha dato scacco */
@@ -2464,7 +2464,7 @@ static u8 game_loop(void) {
         if (rsp == RSP_GAME_OVER) {           /* l'umano ha chiuso la partita */
             hist_push(m, (const char *)pendSan);
             show_history();
-            if (!read_over_tail(&reason, &winner)) return 0;
+            if (!read_over_tail(&reason, &winner)) return 2;
             show_game_over(reason, winner);
             return 1;                         /* Q premuto: menu */
         }
@@ -2472,7 +2472,7 @@ static u8 game_loop(void) {
             hist_push(m, (const char *)pendSan);
             rc = recv_best_payload();
             if (rc == 2) {
-                if (!recover_link()) return 0;
+                if (!recover_link()) return 2;
                 continue;
             }
             if (rc == 1) {          /* game over: Q premuto al risultato */
@@ -2481,7 +2481,7 @@ static u8 game_loop(void) {
             continue;
         }
         /* risposta ignota o assente: protocollo sfasato, non prosegue a vuoto */
-        if (!recover_link()) return 0;
+        if (!recover_link()) return 2;
     }
 }
 
@@ -2602,8 +2602,7 @@ int main(void)
             u8 idx = ask_fame();
             exActive = 0xFF;
             if (idx != 0xFF) {
-                rc = replay_loop(idx);
-                if (rc == 0) return 0;    /* errore di link */
+                (void)replay_loop(idx);   /* errore di link: rc 2 = menu */
             }
             continue;                     /* fine partita/Q/ripensa: menu */
         }
@@ -2615,13 +2614,12 @@ int main(void)
             gen_960();
             flip = (humanColor == BLACK) ? 1 : 0;
             rc = start_960_game();
-            if (rc == 2) return 1;
+            if (rc == 2) { exActive = 0xFF; continue; }  /* link morto: menu */
             if (rc == 1) {          /* finita subito: Q gia' premuto */
                 exActive = 0xFF;
                 continue;
             }
-            /* 0 = link morto: esci; 1/2 = game over o Q: menu */
-            if (game_loop() == 0) return 0;
+            (void)game_loop();    /* game over, Q o link morto: menu */
             exActive = 0xFF;
             continue;
         }
@@ -2633,13 +2631,12 @@ int main(void)
                 exActive = idx;
                 flip = (humanColor == BLACK) ? 1 : 0;
                 rc = start_exercise(idx);
-                if (rc == 2) return 1;
+                if (rc == 2) { exActive = 0xFF; continue; }  /* link morto: menu */
                 if (rc == 1) {          /* finita subito: Q gia' premuto */
                     exActive = 0xFF;
                     continue;
                 }
-                /* 0 = link morto: esci; 1/2 = game over o Q: menu */
-                if (game_loop() == 0) return 0;
+                (void)game_loop();    /* game over, Q o link morto: menu */
                 exActive = 0xFF;
                 continue;
             }
@@ -2664,18 +2661,18 @@ int main(void)
         if (comm_tx_byte(CMD_SET_COLOR) != 0 || comm_tx_byte(humanColor) != 0 ||
             comm_tx_byte(CMD_SET_LEVEL) != 0 || comm_tx_byte(level) != 0) {
             link_error();
-            return 1;
+            continue;
         }
         (void)wait_ack();
         (void)wait_ack();
 
         rc = start_new_game();
-        if (rc == 2) return 1;
+        if (rc == 2) { exActive = 0xFF; continue; }  /* link morto: menu */
         if (rc == 1) {          /* partita finita subito (es. apertura):
                                    Q gia' premuto sul risultato */
             continue;               /* si ripassa dal menu */
         }
-        /* 0 = link morto: esci; 1/2 = game over o Q: si riparte dal menu */
-        if (game_loop() == 0) return 0;
+        (void)game_loop();          /* game over, Q o link morto: menu */
     }
+    return 0;        /* mai raggiunto: silenzia l'avviso cc65 su main */
 }
