@@ -101,8 +101,9 @@ static const unsigned char promoType[4] = { KNIGHT, BISHOP, ROOK, QUEEN };
 #define TIME_YOU_ROW 2
 #define TIME_AI_ROW  3              /* timer subito sotto titolo e mossa AI */
 #define HIST_HEAD    7              /* intestazione sopra l'elenco mosse */
-#define HIST_ROW     8
-#define HIST_ROWS    7
+#define HIST_COLROW  8              /* testate delle due colonne YOU/AI   */
+#define HIST_ROW     9
+#define HIST_ROWS    11
 #define PROMPT_ROW 20
 #define MSG_ROW    21
 #define OVER_ROW   22
@@ -187,7 +188,6 @@ static u8 h1, h2;
 static u8 joyCursor;                /* casa 0x88 del cursore */
 static u8 joyFrom;                  /* casa selezionata (0xFF = nessuna) */
 
-static char aiMove[8];              /* ultima mossa del computer (e2-e4) */
 static u8 hasAiMove;                /* 1 = c'e' una mossa del computer da mostrare */
 static s16 aiScore;
 static u8 aiDepth;
@@ -205,8 +205,7 @@ static u8 start960[8];
 /* timer (jiffy): segmento aperto = l'orologio corre per quel lato */
 #define SEG_PLAYER 0
 #define SEG_AI     1
-static u32 plBase, aiBase;          /* jiffy accumulati nei segmenti chiusi */
-static u32 segT0;                   /* clock() di apertura del segmento */
+static u32 plSec, aiSec;            /* secondi accumulati nei segmenti chiusi */
 static u8  segWho;                  /* SEG_PLAYER o SEG_AI */
 
 /* snapshot per la mossa del giocatore: visibile subito, ripristinata
@@ -809,41 +808,91 @@ static void paint_sq(u8 sq)
 }
 
 /* ================================================================== */
-/* timer                                                               */
+/* timer: TOD delle due CIA                                            */
 /* ================================================================== */
 
-static u32 player_ticks(void)
+/* CIA1 TOD ($DC08-$DC0B) = cronometro YOU, CIA2 TOD ($DD08-$DD0B) = AI.
+ * Il TOD gira a 50 Hz (PAL) e conta in BCD: decimi, secondi, minuti, ore
+ * (bit 7 = PM). All'apertura di un segmento si azzera il TOD di chi e' al
+ * tratto (con CRB bit 7 = 0 la scrittura imposta l'ora; scrivendo le ore
+ * il conteggio parte) e alla chiusura si legge e accumula in secondi.
+ * Lettura: le ore per prime (congelano i contatori), i decimi per ultimi
+ * (li sbloccano). Il segmento in corso e' direttamente la lettura TOD:
+ * l'azzeramento e' 0 (le ore a 0 si leggono come 12 AM, che con %12 vale
+ * 0). Un segmento oltre le 24 ore riparte da zero: non e' un caso reale. */
+#define CIA1_TOD 0xDC08
+#define CIA2_TOD 0xDD08
+
+static u8 bcd2bin(u8 v)
 {
-    return plBase + (segWho == SEG_PLAYER ? (u32)clock() - segT0 : 0UL);
+    return (u8)((v >> 4) * 10 + (v & 0x0F));
 }
 
-static u32 ai_ticks(void)
+static u32 tod_secs(u16 base)
 {
-    return aiBase + (segWho == SEG_AI ? (u32)clock() - segT0 : 0UL);
+    u8 h = PEEK((u16)(base + 3));   /* ore: congela i contatori */
+    u8 m = PEEK((u16)(base + 2));
+    u8 s = PEEK((u16)(base + 1));
+    u32 t;
+
+    (void)PEEK(base);               /* decimi: sblocca i contatori */
+    t = (u32)(bcd2bin((u8)(h & 0x3F)) % 12) * 3600UL
+      + (u32)bcd2bin(m) * 60UL + (u32)bcd2bin(s);
+    if (h & 0x80) t += 43200UL;
+    return t;
+}
+
+static void tod_start(u16 base)
+{
+    u16 crb = (u16)(base + 7);
+    POKE(crb, (u8)(PEEK(crb) & 0x7F));  /* bit 7 = 0: scrivere = impostare */
+    POKE(base, 0);                      /* decimi */
+    POKE((u16)(base + 1), 0);           /* secondi */
+    POKE((u16)(base + 2), 0);           /* minuti */
+    POKE((u16)(base + 3), 0);           /* ore: fa partire il conteggio */
+}
+
+static u32 player_secs(void)
+{
+    return plSec + (segWho == SEG_PLAYER ? tod_secs(CIA1_TOD) : 0UL);
+}
+
+static u32 ai_secs(void)
+{
+    return aiSec + (segWho == SEG_AI ? tod_secs(CIA2_TOD) : 0UL);
 }
 
 /* chiude il segmento corrente (se diverso) e apre quello di who */
 static void seg_open(u8 who)
 {
     if (segWho == who) return;
-    if (segWho == SEG_PLAYER) plBase += (u32)clock() - segT0;
-    else                      aiBase += (u32)clock() - segT0;
-    segT0 = (u32)clock();
+    if (segWho == SEG_PLAYER) plSec += tod_secs(CIA1_TOD);
+    else                      aiSec += tod_secs(CIA2_TOD);
     segWho = who;
+    tod_start(who == SEG_PLAYER ? CIA1_TOD : CIA2_TOD);
 }
 
-/* m:ss da jiffy */
-static void scr_time(u8 x, u8 y, u32 j, u8 color)
+/* azzera entrambi i cronometri (nuova partita / replay / esercizio) */
+static void timers_reset(void)
 {
-    unsigned int m = (unsigned int)((j / 3600UL) % 100);
-    char b[7];
+    plSec = aiSec = 0;
+    segWho = SEG_PLAYER;
+    tod_start(CIA1_TOD);
+    tod_start(CIA2_TOD);
+}
+
+/* m:ss da secondi */
+static void scr_time(u8 x, u8 y, u32 s, u8 color)
+{
+    unsigned int m = (unsigned int)((s / 60UL) % 100);
+    char b[6];
     u8 i = 0;
 
     if (m >= 10) b[i++] = (char)('0' + m / 10);
     b[i++] = (char)('0' + (m % 10));
     b[i++] = ':';
-    b[i++] = (char)('0' + ((j / 600UL) % 6));
-    b[i++] = (char)('0' + ((j / 60UL) % 10));
+    b[i++] = (char)('0' + ((s % 60UL) / 10UL));
+    b[i++] = (char)('0' + (s % 10UL));
     b[i] = 0;
     scr_blank(x, y, 6, COLOR_BLACK);
     scr_puts(x, y, b, color);
@@ -852,9 +901,9 @@ static void scr_time(u8 x, u8 y, u32 j, u8 color)
 static void show_timers(void)
 {
     scr_puts(0, TIME_YOU_ROW, "YOU", COLOR_WHITE);
-    scr_time(4, TIME_YOU_ROW, player_ticks(), COLOR_WHITE);
+    scr_time(4, TIME_YOU_ROW, player_secs(), COLOR_WHITE);
     scr_puts(0, TIME_AI_ROW, "AI", COLOR_WHITE);
-    scr_time(4, TIME_AI_ROW, ai_ticks(), COLOR_WHITE);
+    scr_time(4, TIME_AI_ROW, ai_secs(), COLOR_WHITE);
 }
 
 /* ================================================================== */
@@ -889,10 +938,6 @@ static void show_check_note(void)
 
 static void show_status(void)
 {
-    scr_blank(0, MOVE_ROW, PANEL_W, COLOR_BLACK);
-    scr_puts(0, MOVE_ROW, "AI:", COLOR_WHITE);
-    if (hasAiMove) scr_puts(4, MOVE_ROW, aiMove, COLOR_YELLOW);
-
     scr_blank(0, VAL_ROW, PANEL_W, COLOR_BLACK);
     scr_puts(0, VAL_ROW, "val", COLOR_WHITE);
     if (hasAiMove) scr_snum(4, VAL_ROW, aiScore, COLOR_WHITE);
@@ -1043,11 +1088,13 @@ static int line_put(char *line, int pos, const u8 *s, int max, int maxc)
 
 static void show_history(void)
 {
-    char line[24];
+    char line[9];
     u16 npairs, first, pn;
     u8 row, pos, num;
 
     scr_puts(0, HIST_HEAD, "MOSSE u=undo", COLOR_WHITE);
+    scr_puts(0, HIST_COLROW, "YOU", COLOR_WHITE);
+    scr_puts(7, HIST_COLROW, "AI", COLOR_WHITE);
     for (row = 0; row < HIST_ROWS; row++)
         scr_blank(0, HIST_ROW + row, PANEL_W, COLOR_BLACK);
 
@@ -1062,13 +1109,18 @@ static void show_history(void)
         if (num >= 10)  line[pos++] = (char)('0' + (num / 10) % 10);
         line[pos++] = (char)('0' + num % 10);
         line[pos++] = '.';
-        pos = line_put(line, pos, histSan[pn * 2], PANEL_W, 8);
-        if (pn * 2 + 1 < histN && pos < PANEL_W) {
-            line[pos++] = ' ';
-            pos = line_put(line, pos, histSan[pn * 2 + 1], PANEL_W, 8);
-        }
+        pos = line_put(line, pos, histSan[pn * 2], sizeof(line) - 1,
+                       (int)(7 - pos));
         line[pos] = 0;
         scr_puts(0, HIST_ROW + row, line, COLOR_WHITE);
+        if (pn * 2 + 1 < histN) {
+            char rb[7];
+            u8 k;
+            for (k = 0; k < 6 && histSan[pn * 2 + 1][k]; k++)
+                rb[k] = (char)histSan[pn * 2 + 1][k];
+            rb[k] = 0;
+            scr_puts(7, HIST_ROW + row, rb, COLOR_WHITE);
+        }
     }
 }
 
@@ -1682,11 +1734,6 @@ static unsigned char recv_best_payload(void) {
     if (flags & F_DRAW50)       drawNote = 1;
     else if (flags & F_DRAWREP) drawNote = 2;
 
-    memcpy(aiMove, pendSan, sizeof(aiMove));
-    if (checkFlag) {
-        u8 l = (u8)strlen(aiMove);
-        if (l < sizeof(aiMove) - 1) { aiMove[l] = '+'; aiMove[l + 1] = 0; }
-    }
     hasAiMove = 1;
 
     show_status();
@@ -1734,9 +1781,7 @@ static unsigned char start_new_game(void) {
     checkFlag = 0;
     joyFrom = 0xFF;
     joyCursor = 0xFF;
-    plBase = aiBase = 0;
-    segT0 = (u32)clock();
-    segWho = SEG_PLAYER;
+    timers_reset();
     draw_board();
 
     drain_link();
@@ -2220,9 +2265,7 @@ static unsigned char start_exercise(u8 idx)
     drawNote = 0;
     joyFrom = 0xFF;
     joyCursor = 0xFF;
-    plBase = aiBase = 0;
-    segT0 = (u32)clock();
-    segWho = SEG_PLAYER;
+    timers_reset();
     flip = (humanColor == BLACK) ? 1 : 0;
     draw_board();
     show_history();
@@ -2297,9 +2340,7 @@ static unsigned char start_960_game(void)
     drawNote = 0;
     joyFrom = 0xFF;
     joyCursor = 0xFF;
-    plBase = aiBase = 0;
-    segT0 = (u32)clock();
-    segWho = SEG_PLAYER;
+    timers_reset();
     draw_board();
     show_history();
 
@@ -2533,8 +2574,7 @@ int main(void)
     joyCursor = 0xFF;
     joyFrom = 0xFF;
     hasAiMove = 0;
-    segWho = SEG_PLAYER;
-    segT0 = (u32)clock();
+    timers_reset();
 
     /* il menu si prepara in RAM ($B800) mentre a video c'e' ancora lo
      * schermo del BASIC: al flip appare gia' completo (scacchiera vuota
