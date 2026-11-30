@@ -145,7 +145,12 @@ tools/vice_test_timeout.py  esegue test_timeout.prg in x64sc, controlla il bordo
    `docs/PROTOCOL.md`); l'ESP32 serve `esp32/chessui_prg.h` (generato da
    `tools/make_cart.py`, committato) e poi rilascia /EXROM e manda GO.
    Lo stub fa `cli` prima del salto (il crt0 cc65 non lo fa) e salta
-   all'entry cc65 ($080D) in RAM: il gioco gira identico a oggi.
+   all'entry cc65 ($080D) in RAM: il gioco gira identico a oggi. Due
+   insidie chiuse: CHROUT vuole PETSCII, quindi il messaggio di caricamento
+   (stringa ASCII) va scritto direttamente in screen RAM con `and #$3F`; e
+   `linkSetup()` tiene /RESET del C64 basso finche' EPROM e bus sono pronti,
+   perche' CINT non tocca `$DD00` (banca VIC) e un avvio libero durante il
+   boot dell'ESP32 mostra schermata sporca.
 
 ## Insidie già pagate (non reintrodurle)
 

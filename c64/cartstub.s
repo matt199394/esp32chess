@@ -56,14 +56,11 @@ ColdStart:
         jsr     $fda3           ; IOINIT: CIA, IRQ, pagina $01 di default
         jsr     $fd50           ; RAMTAS: test RAM, schermo a $0400
         jsr     $fd15           ; RESTOR: vettori IRQ/NMI/BRK di default
-        jsr     $ff5b           ; CINT: editor schermo init e pulito
-        lda     #$C8            ; VIC: 40 colonne, niente multicolor. Il VIC
-        sta     $D016           ; si sveglia con $D016 casuale e il KERNAL
-                                ; non lo tocca (unico write KERNAL e' il
-                                ; STX $D016 del reset, con X spazzina):
-                                ; senza questo la scritta esce a blocchi
-        lda     #$15            ; VIC: schermo a $0400 + charset maiuscolo
-        sta     $D018           ; a $1000, coerente con $0288=$04 di CINT
+        jsr     $ff5b           ; CINT: editor, schermo pulito e VIC gia'
+                                ; init (tabella $ECB9 copiata su $D000-$D02E:
+                                ; $D016=$08, $D018=$14, bordo/sfondo $0E/$06,
+                                ; IOINIT ha gia' messo $DD00=$07 = banca 0):
+                                ; nessun registro VIC da sistemare a mano
         lda     #$37            ; cart a $8000 visibile + KERNAL: come la
         sta     $01             ; config del bootstrap di riferimento; il
                                 ; crt0 di chessui passa poi a $36 da solo
@@ -72,13 +69,15 @@ ColdStart:
         lda     #>NmiRti
         sta     $0319
 
-        ldx     #0              ; avviso su schermo (editor init sopra da
-PrintMsg:                       ; CINT, charset ROM di fabbrica)
-        lda     Msg,x
-        beq     ReqStart
-        jsr     $FFD2           ; CHROUT
-        inx
-        bne     PrintMsg
+        ldx     #0              ; avviso: scritto DIRETTAMENTE in screen RAM
+PrintMsg:                       ; (riga 1). Non via CHROUT: il rendering non
+        lda     Msg,x           ; deve dipendere dai vettori KERNAL ne' dal
+        beq     ReqStart        ; flag di maiuscole/minuscole $0291 (il ramo
+        and     #$3F            ; "shifted" di CHROUT scrive $41-$5A se $0291
+        sta     $0428,x         ; e' a 1, che col charset maiuscolo sono glifi
+        inx                     ; grafici). and #$3F converte in screen code
+        bne     PrintMsg        ; sia ASCII ($41-$5A) che PETSCII ($C1-$DA):
+                                ; A-Z -> $01-$1A, cifre e spazio invariati
 
 ReqStart:
         lda     #LOADER_REQ
@@ -205,4 +204,4 @@ RxByte:
 NmiRti:
         rti
 
-Msg:    .byte   13, "CARICAMENTO DA ESP32", 0
+Msg:    .byte   "CARICAMENTO DA ESP32", 0

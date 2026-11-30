@@ -136,16 +136,15 @@ static void linkSetup() {
   attachInterrupt(C64IO1, isr_io1, RISING);
   attachInterrupt(C64IO2, isr_io2, FALLING);
 
-  /* Boot del C64: senza questi due pin il C64 resta in reset (schermo nero).
-   * /EXROM basso (CLED HIGH) = EPROM $8000 mappata -> il C64 boota nello stub
-   * (CBM80) che chiede il download della UI; /RESET alto = C64 in run. Poi un
-   * impulso di reset per un boot pulito anche se il C64 e' stato acceso
-   * mentre l'ESP32 stava ancora partendo. */
+  /* Boot del C64: /RESET tenuto BASSO dal primo istante e rilasciato solo
+   * quando tutto e' pronto. /EXROM basso (CLED HIGH) = EPROM $8000 mappata ->
+   * il C64 boota nello stub (CBM80) che chiede il download della UI; /RESET
+   * alto = C64 in run. Se il C64 restasse libero mentre l'ESP32 e' ancora in
+   * boot (pin in alta impedenza) partirebbe con il bus in uno stato qualunque
+   * e booterebbe due volte: cosi' parte una volta sola, a bus pronto. */
+  pinMode(oC64RST, OUTPUT);  digitalWrite(oC64RST, LOW);   /* reset tenuto */
   pinMode(CLED, OUTPUT);     digitalWrite(CLED, HIGH);     /* EPROM mappata */
-  pinMode(oC64RST, OUTPUT);  digitalWrite(oC64RST, HIGH);  /* run */
   pinMode(resetSwitch, INPUT_PULLUP);
-  delay(50);
-  digitalWrite(oC64RST, LOW);                              /* reset */
   delay(250);
   digitalWrite(oC64RST, HIGH);                             /* run */
 

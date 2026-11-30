@@ -93,6 +93,20 @@ Regole del canale loader:
   stesso motivo per cui il bootstrap di riferimento copia il loader a
   `$C000` prima del comando 112. Anche il vettore NMI `$0318` viene
   ripuntato a un `rti` in RAM prima del DONE.
+- La scritta "CARICAMENTO DA ESP32" viene scritta **direttamente nella RAM
+  schermo** (`$0428`, riga 1) convertendo ASCII `->` screen code con `and #$3F`:
+  via `$FFD2`/CHROUT la stringa ASCII esce con glifi grafici (CHROUT si aspetta
+  PETSCII, A-Z = `$C1-$DA`; le cifre `$30-$39` coincidono in entrambe le
+  tabelle, per questo in prova si leggeva solo il "32" finale).
+- Lo stub NON sistema registri VIC a mano: CINT copia la tabella `$ECB9` su
+  `$D000-$D02E` (`$D016=$08`, `$D018=$14`, bordo `$0E`/sfondo `$06`) e IOINIT
+  riporta la banca VIC a 0 (`$DD00=$07`, `$DD02=$3F`): lo stato VIC/CIA di
+  una sessione precedente che sopravvive al reset non conta.
+- `linkSetup()` tiene /RESET del C64 basso dal primo istante e lo rilascia
+  solo con EPROM mappata e bus pronto: il C64 boota una volta sola, direttamente
+  nello stub. (Prima lasciava un primo avvio libero durante il boot
+  dell'ESP32.) Un pull-down hardware sull'ingresso del 74LS14 copre anche la
+  finestra del bootloader ESP32, che il firmware non puo' raggiungere.
 - Se il GOACK non arriva in ~1 s l'ESP32 rimappa l'EPROM: un reset del C64
   riparte dallo stub e ritenta il boot da cartuccia.
 - Dopo il boot da cartuccia non chiamare mai CLR (`$a659`) né il relink BASIC
