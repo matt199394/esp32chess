@@ -352,6 +352,9 @@ Tutti i bug analizzati e risolti — freeze dopo N mosse (timeout + resync),
 jiffy clock big-endian, flash della scacchiera al RUN, charset che cancellava
 lo stack C, uscite silenziose al BASIC, schermate blu — sono documentati con
 causa, verifica e lezione in [`docs/BUGS.md`](docs/BUGS.md).
+
+---
+
 ## Struttura del repository
 
 ```
