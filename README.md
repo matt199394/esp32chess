@@ -10,17 +10,20 @@ la valutazione e la ricerca alpha-beta. Il C64 mantiene soltanto una **copia
 della board per il disegno** e dialoga con l'ESP32 attraverso un protocollo
 binario a 8 bit pieni sul bus della cartuccia (`$DE00` / `$DF00` + `/NMI`).
 
-> **Stato attuale: bozza funzionante ma NON stabile.** Il motore, il protocollo
-> e la UI testuale compilano e girano; resta però un **bug aperto e non
-> risolto**: `chessui` (la UI C64) **si blocca dopo un numero di mosse che si
-> ripete partita dopo partita**. Dettagli e analisi in
-> [Stato dello sviluppo](#stato-dello-sviluppo) e [`docs/BUGS.md`](docs/BUGS.md).
+> **Stato attuale: funzionante, provato su hardware reale in tutte le
+> modalità** (scacchi, scacchi 960, esercizi, partite famose). La UI C64 è
+> **grafica** (scacchiera con pezzi Don's Gambit, suoni SID, joystick) e viene
+> avviata in due modi: **scaricata dall'ESP32 al boot** (cartuccia 8K con stub
+> in EPROM, ~4 s) oppure **caricata da SD2IEC** senza EPROM. La storia dei bug
+> analizzati e risolti (freeze, timeout, jiffy clock big-endian, charset vs
+> stack, reset spontanei del C64) è in [`docs/BUGS.md`](docs/BUGS.md).
 
 ---
 
 ## Indice
 
 - [Architettura](#architettura)
+- [Modalità di gioco](#modalità-di-gioco)
 - [Hardware e pinout della cartuccia](#hardware-e-pinout-della-cartuccia)
 - [Protocollo](#protocollo)
 - [Build e prova](#build-e-prova)
@@ -63,6 +66,68 @@ binario a 8 bit pieni sul bus della cartuccia (`$DE00` / `$DF00` + `/NMI`).
    `BEST_MOVE` (oppure `ILLEGAL` / `GAME_OVER`).
 4. L'ESP32 controlla anche le regole di patta (50 mosse, tripla ripetizione,
    materiale insufficiente).
+
+---
+
+## Modalità di gioco
+
+Il menu a cursore (joystick o tastiera) offre quattro voci.
+
+### Scacchi
+
+Partita umano vs computer: 4 livelli di difficoltà, colore a scelta. La UI
+mostra la valutazione corrente, la profondità di ricerca, l'avviso di scacco e
+lo storico delle mosse in **due colonne** (YOU / AI) con numeri progressivi.
+I **timer** dei due lati usano il **TOD delle due CIA** (niente timer
+software). `u` annulla l'ultima coppia di mosse ridisegnando **solo le case
+toccate**; il cursore è giallo sulla selezione del giocatore, rosa sulla mossa
+dell'AI.
+
+### Scacchi 960 (Fischer random)
+
+Posizione iniziale generata con i vincoli di Fischer (alfieri su colori
+opposti, re tra le torri). Il C64 invia il setup all'ESP32 con `960_LOAD`
+(8 byte: tipo di pezzo per la prima traversa); arrocchi e regole restano
+responsabilità del motore.
+
+### Partite famose (30)
+
+Replay di 30 partite storiche (`FAME_LOAD`/`FAME_NEXT`): avanzamento e
+indietro semimossa per semimossa con il joystick o la tastiera; a lista
+esaurita la UI mostra il risultato storico della partita. L'elenco delle
+partite è in `esp32/famous_games.h` (sorgente: `tools/famous_games.txt`).
+
+### Esercizi (50)
+
+Posizioni caricate con `EX_LOAD` e verificate dal motore sull'ESP32; l'umano
+gioca **il lato che vince** e la UI accetta solo la soluzione corretta (i mati
+sono forzati, i finali tecnici sono raggiungibili dalla posizione data):
+
+| Sezione | Tema | Nr. |
+|---|---|---:|
+| A | matto in 1 (donna, torre, cavallo, alfiere, affogato) | 9 |
+| B | matto in 2 | 8 |
+| C | Re + Torre vs Re (confinamento e matto) | 15 |
+| D | Re + Donna vs Re | 8 |
+| E | finali di pedone (opposizione, case chiave, quadrato) | 10 |
+
+Durante l'esercizio `v` mostra la soluzione in notazione algebrica
+internazionale e `u` resta disponibile per riprovare. Le posizioni e le
+soluzioni sono in [docs/ESERCIZI.md](docs/ESERCIZI.md); gli header C64/ESP32
+(`c64/exercises.h`, `esp32/exercises.h`) sono generati da
+`tools/exercises2h.c` da `tools/exercises.txt`.
+
+### Altre funzioni della UI
+
+- **Pulsante sulla cartuccia** (net `iRST`, GPIO15): reset **contemporaneo** di
+  C64 ed ESP32 (pressione ≥ 300 ms; polling, mai interrupt — GPIO15 è pin di
+  strapping).
+- Effetti sonori SID, charset custom (pezzi Don's Gambit) installato a $B000,
+  schermo in banca VIC 2 ($B800).
+- Robustezza: timeout su tutte le letture, `GET_HIST` per la resincronizzazione
+  dopo un errore di trasporto, errori di link che riportano al **menu** invece
+  di uscire dal programma; l'overflow del ring buffer NMI è rilevato, non
+  subìto in silenzio.
 
 ---
 
@@ -161,6 +226,13 @@ come 2 byte grezzi lo/hi**.
 | `MOVE`      | `0x4D` `'M'` | mossa lo, hi | mossa dell'umano |
 | `UNDO`      | `0x55` `'U'` | — | ritira l'ultima coppia di mosse |
 | `QUIT`      | `0x51` `'Q'` | — | termina / torna al menu |
+| `GET_HIST`  | `0x47` `'G'` | — | chiede lo storico mosse (resync) |
+| `GO`        | `0x45` `'E'` | — | muovi se è il turno del computer |
+| `FAME_LOAD` | `0x46` `'F'` | 1 byte (indice 0..29) | carica la partita famosa |
+| `FAME_NEXT` | `0x50` `'P'` | — | prossima semimossa del replay |
+| `END_LOAD`  | `0x53` `'S'` | 1 byte (indice) | carica un finale predefinito |
+| `EX_LOAD`   | `0x58` `'X'` | 1 byte (indice 0..49) | carica un esercizio |
+| `960_LOAD`  | `0x39` `'9'` | 8 byte (pezzi 1ª traversa) | setup Chess 960 |
 
 ### Risposte ESP32 → C64
 
@@ -170,6 +242,8 @@ come 2 byte grezzi lo/hi**.
 | `0x01` | `ACK` | — |
 | `0x02` | `BEST_MOVE` | mossa lo, mossa hi, score lo, score hi, depth (u8), flags (u8) |
 | `0x03` | `GAME_OVER` | reason (u8), winner (u8) |
+| `0x04` | `HIST` | n lo, n hi, poi n mosse (lo, hi) |
+| `0x05` | `MOVED` | flags (u8); nel replay: flags + mossa lo + mossa hi |
 
 `flags`: bit 0 = `F_CHECK`, bit 1 = `F_GAMEOVER` (segue subito `GAME_OVER`).
 `reason`: 1 matto, 2 stallo, 3 regola 50 mosse, 4 tripla ripetizione,
@@ -197,9 +271,22 @@ MOVE_NONE = 0xFFFF
 
 ```bash
 cd c64
-make                 # -> chessui.prg
+make                 # -> chessui.prg (per SD2IEC o prove in VICE)
+make cart            # -> rigenera esp32/chessui_prg.h + c64/chessui.crt
 x64sc chessui.prg    # solo UI: senza cartuccia resta in attesa di $DF00 bit 7
 ```
+
+Il payload della UI viene incorporato nel firmware (`esp32/chessui_prg.h`):
+al boot, lo stub in EPROM della cartuccia lo **scarica dall'ESP32 nella RAM
+del C64** ($0801, ~34 KB, ~4 s) e lo esegue.
+
+### Modalità alternativa: UI da SD2IEC
+
+Compilando il firmware con `-DUI_FROM_SD` l'EPROM resta fuori mappa: il C64
+boota il BASIC e la UI si carica dal disco dell'SD2IEC
+(`LOAD"CHESSUI",8,1` + `RUN`, copiando `c64/chessui.prg` sulla SD).
+Comunicazione `$DE00`/`$DF00`+NMI identica: utile per discriminare problemi
+di boot/stub dai reset spontanei del C64 (vedi `docs/BUGS.md`, sessione 20).
 
 ### ESP32 (motore via seriale, per test)
 
@@ -228,103 +315,43 @@ arduino-cli upload  -p /dev/ttyACM0 --fqbn esp32:esp32:mhetesp32minikit esp32
 
 ## Stato dello sviluppo
 
-### Fatto e verificato in compilazione
+### Fatto e verificato su hardware reale
 
 - [x] Porting del motore CHESS 2026 su ESP32 (board 0x88, movegen, alpha-beta,
       quiescenza, zobrist, regole di patta).
-- [x] Protocollo §4 implementato su entrambi i lati.
 - [x] Trasporto ESP32: `Serial` (default) e bus cartuccia (`-DUSE_C64_BUS`).
-- [x] Trasporto C64: `comm.s` (tx in polling + rx via NMI, ring buffer 16 byte).
-- [x] UI C64 testuale con `conio`: board, input `e2e4`, undo, promozione,
-      gestione arrocco/en passant **solo per il disegno**.
-- [x] Boot del C64 pilotato dall'ESP32 (`/RESET` + `/EXROM`).
+- [x] Trasporto C64: `comm.s` (tx in polling + rx via NMI, ring buffer 16 byte
+      con timeout, overflow rilevato e resync via `GET_HIST`).
+- [x] Boot del C64 pilotato dall'ESP32 (`/RESET` + `/EXROM`) con stub in EPROM
+      che scarica la UI dall'ESP32; variante `-DUI_FROM_SD` (caricamento da
+      SD2IEC, senza EPROM mappata).
+- [x] UI grafica: scacchiera con pezzi Don's Gambit, pannello sinistro
+      (valutazione, profondità, scacco, storico YOU/AI, timer su TOD CIA1/CIA2),
+      suoni SID, joystick con debounce, menu a pagine a cursore.
+- [x] Modalità: scacchi (undo selettivo, promozione, arrocco, en passant),
+      **scacchi 960**, **50 esercizi** in 5 sezioni, **30 partite famose** in
+      replay.
+- [x] Pulsante sulla cartuccia (GPIO15) = reset contemporaneo di C64 ed ESP32;
+      log seriale del motivo di reset dell'ESP32 al boot.
+- [x] Robustezza: gli errori di link riportano al menu invece di uscire dal
+      programma; resincronizzazione con ricostruzione della posizione.
 - [x] Entrambi i target compilano puliti.
 
-### In corso / da fare
+### Da fare
 
-- [ ] UI grafica C64 3×3-charset (porting da `chess2026/src/main_c64.c`).
 - [ ] Mock ESP32 per provare la UI in VICE senza cartuccia.
 - [ ] Transposition table / history heuristic sull'ESP32.
 - [ ] `SEARCH_INFO` periodico durante il "penso…".
-- [ ] Test sistematici su hardware reale.
+- [ ] Stabilizzazione dei reset spontanei del C64 (hardware: alimentatore,
+      condensatori, contatti porta espansione — vedi `docs/BUGS.md`,
+      sessione 20).
 
-### 🐞 BUG APERTO (non risolto): `chessui` si blocca dopo un numero fisso di mosse
+### Storia dei bug
 
-**Sintomo.** La UI C64 si **blocca** (nessun input, nessun aggiornamento)
-dopo un certo numero di mosse. Il numero di mosse a cui avviene il blocco
-**si ripete partita dopo partita**: rigiocando la stessa sequenza il blocco
-arriva nello stesso punto. L'ESP32 continua a girare (il firmware ha timeout
-interni e non si blocca), ma il C64 resta fermo in attesa di un byte che non
-arriva più.
-
-**Perché è un blocco definitivo.** In `c64/comm.s` la funzione
-`comm_rx_byte` è un'attesa **senza timeout**:
-
-```asm
-_comm_rx_byte:
-        lda _comm_rx_head
-        cmp _comm_rx_tail
-        beq _comm_rx_byte      ; buffer vuoto -> attende per sempre
-        ...
-```
-
-Basta **un solo byte perso o fuori sequenza** perché il C64 aspetti
-eternamente. L'ESP32, al contrario, ha timeout (50 ms in `busSendByte`,
-2000 ms in `linkReadByte`): dopo un errore abbandona il trasferimento e
-continua, quindi la sequenza resta **definitivamente disallineata**. È il
-meccanismo che trasforma un glitch transitorio in un blocco permanente.
-
-**Analisi del codice / ipotesi in esame** (nessuna ancora confermata sul
-campo):
-
-1. **Perdita di un byte nella raffica `BEST_MOVE` + `GAME_OVER`.**
-   L'ESP32 invia fino a 7 byte (`BEST_MOVE`) + 3 (`GAME_OVER`) consecutivi,
-   sincronizzati solo dall'impulso `/NMI` e dall'ack `/I/O2`. Il ring buffer
-   da 16 byte (15 utili) dovrebbe bastare, ma se un NMI viene perso o
-   l'handshake si accavalla il conteggio va fuori fase.
-2. **NMI spurio che accoda spazzatura.** L'handler NMI legge `$DF00` e lo
-   accoda **sempre**, anche se il byte non è stato richiesto dall'ESP32 (es.
-   NMI da `CIA2`/RESTORE o rumore sulla linea). Un byte in più sposta tutta
-   la lettura successiva di una posizione → `comm_rx_byte` attende un byte
-   che non esiste più.
-3. **Letture di `$DF00` fuori dalla ricezione.** Anche il ciclo di polling di
-   `comm_tx_byte` (`lda $df00` / `bpl`) genera transizioni su `/I/O2`, quindi
-   interrupt `isr_io2` sull'ESP32. Se una di queste letture cade tra
-   `io2 = false` e l'impulso `/NMI` di `busSendByte`, l'ESP32 può credere che
-   il byte sia già stato consumato e sovrascrivere il successivo.
-4. **Nessun byte di sincronizzazione / nessun controllo di sequenza.** Il
-   protocollo non ha header, lunghezza o checksum: dopo il primo
-   disallineamento non c'è modo di recuperare (manca un resync).
-5. **Bug latente nel motore, probabilmente non la causa del blocco.**
-   `gamePly` è `u8` (0..255) ma `commit_move()` compatta `keyHist` con la
-   soglia `(u8)(MAXKEYS - MAXSEARCH - 1) = 303` (non raggiungibile da un
-   `u8`): la compattazione non parte mai e `gamePly` va in wrap dopo 256
-   semimosse. Non provoca crash (gli indici restano dentro `keyHist[320]`),
-   ma **rompe il rilevamento delle ripetizioni** a partita lunga. Va corretto
-   comunque.
-
-**Cosa è stato escluso / verificato.** Compilazione pulita di entrambi i
-target; nessun overflow dimostrabile del ring buffer con le raffiche previste
-(≤10 byte su 15 utili); nessun crash dell'ESP32 (i timeout sono lato
-firmware); `gameHist`/`hist` locali non traboccano alle lunghezze osservate.
-
-**Prossimi passi diagnostici (proposta).**
-
-- Log seriale lato ESP32 di **ogni** byte inviato/ricevuto con contatore
-  (`tx#`, `rx#`) e confronto con il contatore lato C64.
-- Aggiungere al C64 un **timeout** in `comm_rx_byte` con contatore di
-  overflow del ring buffer, per capire se il blocco è "buffer vuoto" o
-  "buffer pieno".
-- Introdurre un **byte di sync/len** (o un resync su timeout) nel protocollo.
-- Disabilitare temporaneamente l'ack `/I/O2` e misurare; poi reintrodurlo con
-  attesa esplicita per-byte.
-- Verificare con l'oscilloscopio/logica analyzer il timing `/NMI` ↔ lettura
-  `$DF00` sui casi che si bloccano.
-
-Dettaglio esteso e note di analisi: [`docs/BUGS.md`](docs/BUGS.md).
-
----
-
+Tutti i bug analizzati e risolti — freeze dopo N mosse (timeout + resync),
+jiffy clock big-endian, flash della scacchiera al RUN, charset che cancellava
+lo stack C, uscite silenziose al BASIC, schermate blu — sono documentati con
+causa, verifica e lezione in [`docs/BUGS.md`](docs/BUGS.md).
 ## Struttura del repository
 
 ```
@@ -333,34 +360,47 @@ esp32/
   chess.c          motore (porting di CHESS 2026; non modificare senza perft)
   chess.h
   protocol.h       costanti del protocollo (KEEP IN SYNC con c64/protocol.h)
+  famous_games.h   le 30 partite famose (mosse, nomi, risultato)
+  exercises.h      i 50 esercizi (posizioni + soluzioni, generato)
+  endgames.h       i finali predefiniti (generato)
+  chessui_prg.h    payload della UI incorporato nel firmware (generato da make cart)
 c64/
-  chessui.c        UI testuale + macchina a stati (bozza)
+  chessui.c        UI grafica + macchina a stati + menu
   comm.s           trasporto byte a byte $DE00/$DF00 + handler NMI
   comm.h
+  cartstub.s       stub in EPROM: scarica la UI dall'ESP32 al boot
+  font_writer.h    charset di base (glyph, cursor arrow, pezzi Don's Gambit)
+  exercises.h / endgames.h   dati esercizi/finali lato C64 (generati)
   protocol.h
-  Makefile         cl65 -> chessui.prg
+  Makefile         make -> chessui.prg; make cart -> chessui_prg.h + chessui.crt
 docs/
   PROTOCOL.md      contratto del protocollo + trasporto fisico
-  BUGS.md          analisi del bug aperto
+  ESERCIZI.md      le 50 posizioni con soluzioni
+  BUGS.md          storia dei bug analizzati e risolti
 tools/
   uart_test.py     prova il motore via seriale
+  make_cart.py     genera il payload per il firmware + il .crt di prova
+  pgn2moves.c      converte il PGN delle partite famose
+  exercises2h.c    genera exercises.h da exercises.txt
+  endgames2h.c     genera endgames.h da endgames.txt
+  san_tool.h       utilità SAN condivise
 ```
 
 ---
 
 ## Roadmap
 
-1. ~~Porting motore + protocollo + UI testuale~~ (fatto).
-2. **Risolvere il blocco di `chessui`** (priorità: vedi [`docs/BUGS.md`](docs/BUGS.md)).
-3. UI grafica C64 3×3-charset (scacchiera 24×24, pezzi glyph 64–123,
-   pannello sinistro, joystick, suoni SID) riusando `chess2026/src/main_c64.c`
-   e mantenendo `comm.s` al posto del motore locale.
-4. Mock dell'ESP32 per provare la UI in VICE senza cartuccia.
-5. Transposition table + history heuristic sull'ESP32.
-6. `SEARCH_INFO` periodico (nodi/depth) durante la ricerca.
-7. Undo robusto, promozione con scelta, conferma uscita.
-8. Test su hardware reale: handshake `$DF00` bit 7, rimbalzo joystick,
-   timing `/NMI` (150 µs).
+1. ~~Porting motore + protocollo + UI~~ (fatto: grafica, joystick, suoni,
+   timer TOD, undo, 960, esercizi, partite famose).
+2. **Stabilizzare l'alimentazione del C64** (reset spontanei in gioco —
+   hardware, vedi `docs/BUGS.md` sessione 20).
+3. Mock dell'ESP32 per provare la UI in VICE senza cartuccia.
+4. Transposition table + history heuristic sull'ESP32.
+5. `SEARCH_INFO` periodico (nodi/depth) durante la ricerca.
+6. Ampliare il fascicolo esercizi (mati in 3, finali di torre, ecc.),
+   verificando ogni posizione con il motore.
+7. Test su hardware reale: timing `/NMI` (150 µs), rimbalzo joystick,
+   lunghe sessioni di gioco.
 
 ---
 
