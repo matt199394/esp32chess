@@ -1008,3 +1008,61 @@ byte di BSS in piu'.
 - Prova su hardware reale da fare lato utente: confermare il
   marcatore V23 nel titolo, il menu a cursore e un arrocco dell'AI
   (re su g8, torre su f8).
+
+## Sessione 20 — "Crash" con schermo BASIC READY: e' un reset del C64, non del programma (SD mode)
+
+### Sintomo
+
+Dopo minuti di gioco (SD mode, UI caricata con `LOAD"CHESSUI.PRG",8,1` + RUN),
+schermo blu con READY e cursore, comandi BASIC inseribili. Prima
+interpretazione: "interrupt fuori sincronismo".
+
+### Diagnosi (evidenze conclusive)
+
+- Log seriale ESP32 fino all'evento: ultima transazione CMD_MOVE **completa e
+  regolare** (`risposta inviata`), poi silenz. Nessun `BOOT
+  reset_reason=...` nuovo → ESP32 mai riavviato. Nessun `loader: richiesta
+  dal C64` → in cart mode il C64 non e' ripartito dallo stub.
+- Sul READY: `PRINT PEEK(56576) AND 3` → **3** e `PRINT PEEK(53272)` →
+  **21**: `$DD00` (banca VIC 0) e `$D018` ($15) sono i **default di CINT**
+  (il gioco li mette a banca 2 / $EC e non li restaura). Quindi **il C64 ha
+  fatto un reset** (CINT eseguito); l'eventuale uscita dal programma via
+  cc65 `_exit` NON tocca quei registri.
+- `LIST` mostra la riga BASIC del gioco → RAM sopravvissuta: reset, non
+  power-off (dopo /RESET i puntatori BASIC $2B-$2D restano).
+
+### Spiegazione unitaria degli episodi blu
+
+E' lo stesso evento con esito diverso a seconda della modalita':
+
+- **cart mode**: reset C64 → riparte lo stub → nuovo download
+  ("CARICAMENTO DA ESP32" e gioco ripartito; nei log: schermata blu con
+  caratteri grafici prima che l'ESP32 sia pronto).
+- **SD mode**: reset C64 → riparte il BASIC (header + READY), il gioco
+  resta in RAM: basta `RUN` per rilanciarlo.
+
+La causa resta **hardware lato C64**: alimentatore (i PSU del C64 sono
+noti per sag della riga 5 V), rumor su /RESET dalla porta espansione,
+contatti cartuccia. Un sag abbastanza breve resetta il C64 senza far
+scattare il brownout dell'ESP32 (soglia ~2,8 V): coerente con ESP32 vivo.
+
+### Escluso
+
+- **Protocollo/ring buffer**: e' lockstep, nel ring non si accumulano
+  mai piu' di ~7 byte (BEST_MOVE); l'esperimento di allargamento a 32
+  byte (commit `4f1447e`) non ha cambiato nulla ed e' stato reverdato
+  (`732be4f`). Restano il flag di overflow rilevato (`_comm_rx_ovf`) e
+  la resincronizzazione automatica.
+- **Uscite dal programma**: dalla build `8002ecf` gli errori di link
+  tornano al menu (nessun `return` raggiungibile in `main`).
+
+### Rimedi (hardware, lato C64)
+
+1. Alimentatore del C64 sospetto: provare un PSU alternativa/rimasterizzata.
+2. Condensatore 100-470 uF sull'alimentazione 5 V vicino alla porta
+   espansione (e gia' previsto quello lato ESP32).
+3. Reseat della cartuccia; fili corti e massicciati su /RESET.
+
+In SD mode, se l'episodio ricapita: la partita in corso e' persa (i
+puntatori BASIC sopravvivono ma il gioco riparte da `RUN`), mentre in
+cart mode la partita riparte da zero dopo il download automatico.
