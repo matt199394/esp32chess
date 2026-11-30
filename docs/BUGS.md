@@ -921,3 +921,148 @@ di finali che l'umano può vincere in un numero minimo di mosse).
 
 - Build cc65 pulita (solo i soliti 4 warning di pointer-signedness);
   BSS fino a $705C, sotto $8400; chessui.prg 22414 byte.
+
+## Sessione 18 — Arrocco dell'AI: re su h8 e torre sparita; riga del titolo sporca (V21 → V22)
+
+### Problemi (segnalati dopo una partita su hardware)
+
+1. **Partita classica: l'arrocco dell'AI lasciava il re su h8 e cancellava
+   la torre.** Il motore manda l'arrocco in forma nativa 960 "re -> casa
+   della propria torre" (e8->h8); `apply_move_local()` controllava
+   `PT(lboard[to]) == ROOK` DOPO aver scritto il re su `lboard[to]`, quindi
+   il ramo non scattava mai e la mossa veniva applicata come passo normale
+   del re (che "mangia" la propria torre). L'arrocco dell'umano sembrava
+   funzionare perche' la UI applica localmente la forma +-2 digitata col
+   cursore (ramo geometrico, sempre corretto).
+2. **Caratteri casuali sulla riga del titolo in tutte le schermate.**
+   Lo schermo sta a $8400 e il charset a $8800, ma il linker non lo sa:
+   BSS/dati che sforano $8400 finiscono esattamente sulla riga 0 (e sopra
+   $8800 corrompono i glyph), senza alcun errore di build. A V18 il BSS
+   finiva a $705C; V19-V21 hanno aggiunto ~3KB di codice.
+
+### Cosa è stato fatto
+
+- `apply_move_local()`: letto `cap = lboard[to]` PRIMA di sovrascriverlo e
+  usato quello per la decodifica "re prende la torre"; riordinato lo
+  spostamento torre/re per le collisioni di colonna c/g (come gia' fatto
+  per `make_move`/`unmake_move` nella V21).
+- **Schermo e charset spostati in banca VIC 3**: schermo $C400, charset
+  $C800 (`SCR_BASE`/`CHR_BASE` + `$DD00` banca 3). $C000-$CFFF e' RAM
+  libera (non decodificabile dalle cartucce); il BSS ora puo' crescere fino
+  a $9000, dove il linker misura lo stack: un eventuale sforamento diventa
+  un ERRORE DI BUILD, non piu' corruzione silenziosa dello schermo.
+- Marcatore di build: **V22**.
+
+### Verifica
+
+- Perft standard 1-5 e perft 960 C/Python invariati (il motore non e'
+  stato toccato in V22; la fix V21 del motore era gia' validata con
+  self-play ASan/UBSan a 1400 partite).
+- Build cc65 e prova su hardware/VICE da fare lato utente; confermare il
+  marcatore V21->V22 nel titolo e controllare `chessui.map`
+  (`__BSS_RUN__` + `__BSS_SIZE__` deve restare sotto $9000).
+
+## Sessione 19 — Freeze totale della V22: il charset cancellava lo stack C (V22 → V23)
+
+### Problema (segnalato su hardware reale)
+
+Con la V22, dopo `RUN` di `chessui.prg`: **blocco totale, nessuna
+scacchiera** (si vedeva solo il testo del BASIC). Diagnosi confermata
+(anche da Claude AI, che ha indovinato): con la `c64.cfg` standard di
+cc65 >= 2.19 il MAIN arriva fino a $D000 e **lo stack C di cc65 sta in
+cima al MAIN, quindi $C000-$CFFF** (`c_sp = __MAIN_START__ +
+__MAIN_SIZE__` in `crt0.s`). La V22 aveva messo il charset a
+$C800-$CFFF, cioe' dentro lo stack: `install_charset()` azzera i 2048
+byte del charset cancellando anche le proprie variabili locali e i
+frame delle funzioni chiamanti (il contatore `j` cadeva a ~$CFF3) e il
+programma muore prima ancora del flip di $DD00/$D018. Riprodotto e
+verificato in un emulatore 6502 minimale: loop infinito dentro
+`_install_charset`, poi salto a $0000.
+
+Era anche la spiegazione mancante della V21: con lo schermo a $8400 il
+BSS finiva a $82BA, a soli ~326 byte dallo schermo — l'headroom era
+cosi' piccolo che la corruzione della riga 0 era questione di pochi
+byte di BSS in piu'.
+
+### Cosa e' stato fatto
+
+- **Banca VIC 2, in cima alla banca**, sopra al programma e lontana
+  dallo stack: charset **$B000-$B7FF**, schermo **$B800-$BBFF**
+  (`SCR_BASE`/`CHR_BASE`), `$DD00` banca 2 (`%01`), `$D018` = $EC.
+  Charset e schermo non si sovrappongono (a differenza della proposta
+  iniziale $B800/$BC00, dove la meta' alta del charset — glifi dei
+  pezzi da 0x80 in su e blocco 0xE0 — sarebbe coincisa con lo schermo).
+- **Makefile: `-Wl -D,__HIMEM__=0xB000`**: il linker confina BSS e
+  stack C (4 KB, $A000-$AFFF) sotto $B000 e fallisce la build se
+  sforano. Il BSS ora ha ~7,5 KB di headroom (finiva a $82BD) e la
+  corruzione della riga 0 della V21 diventa strutturalmente impossibile.
+- Marcatore di build: **V23**.
+
+### Verifica
+
+- Build cc65: `__BSS_RUN__`=$71C0, `__BSS_SIZE__`=$10FD (fine $82BD,
+  ben sotto il limite $A000); MAIN $080D-$AFFF.
+- Emulatore 6502 minimale: menu principale e lista partite famose
+  renderizzati correttamente, riga 0 pulita, nessun freeze (la V22
+  nello stesso emulatore si bloccava dentro `install_charset`).
+- Prova su hardware reale da fare lato utente: confermare il
+  marcatore V23 nel titolo, il menu a cursore e un arrocco dell'AI
+  (re su g8, torre su f8).
+
+## Sessione 20 — "Crash" con schermo BASIC READY: e' un reset del C64, non del programma (SD mode)
+
+### Sintomo
+
+Dopo minuti di gioco (SD mode, UI caricata con `LOAD"CHESSUI.PRG",8,1` + RUN),
+schermo blu con READY e cursore, comandi BASIC inseribili. Prima
+interpretazione: "interrupt fuori sincronismo".
+
+### Diagnosi (evidenze conclusive)
+
+- Log seriale ESP32 fino all'evento: ultima transazione CMD_MOVE **completa e
+  regolare** (`risposta inviata`), poi silenz. Nessun `BOOT
+  reset_reason=...` nuovo → ESP32 mai riavviato. Nessun `loader: richiesta
+  dal C64` → in cart mode il C64 non e' ripartito dallo stub.
+- Sul READY: `PRINT PEEK(56576) AND 3` → **3** e `PRINT PEEK(53272)` →
+  **21**: `$DD00` (banca VIC 0) e `$D018` ($15) sono i **default di CINT**
+  (il gioco li mette a banca 2 / $EC e non li restaura). Quindi **il C64 ha
+  fatto un reset** (CINT eseguito); l'eventuale uscita dal programma via
+  cc65 `_exit` NON tocca quei registri.
+- `LIST` mostra la riga BASIC del gioco → RAM sopravvissuta: reset, non
+  power-off (dopo /RESET i puntatori BASIC $2B-$2D restano).
+
+### Spiegazione unitaria degli episodi blu
+
+E' lo stesso evento con esito diverso a seconda della modalita':
+
+- **cart mode**: reset C64 → riparte lo stub → nuovo download
+  ("CARICAMENTO DA ESP32" e gioco ripartito; nei log: schermata blu con
+  caratteri grafici prima che l'ESP32 sia pronto).
+- **SD mode**: reset C64 → riparte il BASIC (header + READY), il gioco
+  resta in RAM: basta `RUN` per rilanciarlo.
+
+La causa resta **hardware lato C64**: alimentatore (i PSU del C64 sono
+noti per sag della riga 5 V), rumor su /RESET dalla porta espansione,
+contatti cartuccia. Un sag abbastanza breve resetta il C64 senza far
+scattare il brownout dell'ESP32 (soglia ~2,8 V): coerente con ESP32 vivo.
+
+### Escluso
+
+- **Protocollo/ring buffer**: e' lockstep, nel ring non si accumulano
+  mai piu' di ~7 byte (BEST_MOVE); l'esperimento di allargamento a 32
+  byte (commit `4f1447e`) non ha cambiato nulla ed e' stato reverdato
+  (`732be4f`). Restano il flag di overflow rilevato (`_comm_rx_ovf`) e
+  la resincronizzazione automatica.
+- **Uscite dal programma**: dalla build `8002ecf` gli errori di link
+  tornano al menu (nessun `return` raggiungibile in `main`).
+
+### Rimedi (hardware, lato C64)
+
+1. Alimentatore del C64 sospetto: provare un PSU alternativa/rimasterizzata.
+2. Condensatore 100-470 uF sull'alimentazione 5 V vicino alla porta
+   espansione (e gia' previsto quello lato ESP32).
+3. Reseat della cartuccia; fili corti e massicciati su /RESET.
+
+In SD mode, se l'episodio ricapita: la partita in corso e' persa (i
+puntatori BASIC sopravvivono ma il gioco riparte da `RUN`), mentre in
+cart mode la partita riparte da zero dopo il download automatico.

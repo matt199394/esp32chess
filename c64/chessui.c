@@ -5,14 +5,23 @@
  * joystick e due timer (giocatore e AI). La mossa del giocatore viene
  * mostrata subito sulla scacchiera, prima ancora che l'ESP32 risponda.
  * Cronologia in notazione algebrica internazionale (SAN, calcolata sul
- * C64), undo con 'u', replay delle partite famose archiviate sull'ESP32
- * e finali giocabili (menu principale a tre voci).
+ * C64), undo con 'u', replay manuale delle partite famose archiviate
+ * sull'ESP32 (joystick destra = avanti, sinistra = indietro), scacchi 960
+ * con arrocco completo, finali giocabili e credits (menu principale a
+ * cinque voci). Q riporta al menu principale da qualunque punto della
+ * partita; il tasto N non esiste piu'.
  *
  * Il C64 NON genera mosse ne' valuta: mantiene solo una copia della
  * posizione per il display (lboard); la legalita' la decide sempre l'ESP32.
  *
- * Schermo a $8400, charset a $8800 (banca VIC 2): il BSS deve restare
- * sotto $8400 (controllare la map del linker dopo modifiche grosse).
+ * Schermo a $B800, charset a $B000 (banca VIC 2, in cima alla banca,
+ * RAM perche' il runtime cc65 toglie il BASIC da $01; charset e schermo
+ * NON si sovrappongono: charset $B000-$B7FF, schermo $B800-$BBFF). Lo
+ * stack C di cc65 (>= 2.19) sta in cima al MAIN, qui sotto $B000
+ * ($A000-$AFFF): non toccare quella zona. Il linker (-D __HIMEM__=0xB000)
+ * confina BSS e stack C sotto $B000 e fallisce la build se sforano,
+ * quindi non possono piu' invadere schermo/charset (il freeze della
+ * V22) ne' la riga 0 (corruzione V21).
  */
 
 #include <conio.h>
@@ -25,7 +34,7 @@
 #include "protocol.h"
 #include "comm.h"
 #include "font_writer.h"
-#include "endgames.h"
+#include "exercises.h"
 
 /* ---- tipi (cc65: int = 16 bit) ---- */
 typedef unsigned char  u8;
@@ -66,28 +75,35 @@ typedef signed long    s32;
 #define M_PROMO(m) ((u8)(((m) >> 14) & 3))
 #define MOVE_NONE ((u16)0xFFFF)
 #define MOVE_UNDO ((u16)0xFFFE)     /* richiede from 0x7E/to 0x7F: irraggiungibile */
+#define MOVE_SOL  ((u16)0xFFFD)     /* 'v' in un esercizio: mostra la soluzione */
 
 static const unsigned char promoType[4] = { KNIGHT, BISHOP, ROOK, QUEEN };
 
-/* ---- layout: schermo in banca VIC 2, scacchiera 3x3 caratteri per casa ---- */
-#define SCR_BASE   0x8400
+/* ---- layout: schermo in cima alla banca VIC 2, 3x3 caratteri per casa ---- */
+#define SCR_BASE   0xB800   /* banca VIC 2: RAM per il CPU (crt0 cc65
+                              * toglie il BASIC da $01) e visibile al VIC;
+                              * sopra non c'e' niente, il charset sta a
+                              * $B000-$B7FF, lo stack C a $A000-$AFFF e il
+                              * BSS fino a $A000 (garantito da
+                              * __HIMEM__=0xB000) */
 #define COL_BASE   0xD800
-#define CHR_BASE   0x8800
+#define CHR_BASE   0xB000
 
 #define BOARD_X    14
 #define BOARD_Y    1
 #define FILE_ROW   0
 #define RANK_COL_R 38
 
-#define MOVE_ROW   2
-#define VAL_ROW    5
-#define DEPTH_ROW  6
-#define CHECK_ROW  8
-#define TIME_YOU_ROW 10
-#define TIME_AI_ROW  11
-#define HIST_HEAD    12
-#define HIST_ROW     13
-#define HIST_ROWS    7
+#define MOVE_ROW   1
+#define VAL_ROW    4
+#define DEPTH_ROW  5
+#define CHECK_ROW  6
+#define TIME_YOU_ROW 2
+#define TIME_AI_ROW  3              /* timer subito sotto titolo e mossa AI */
+#define HIST_HEAD    7              /* intestazione sopra l'elenco mosse */
+#define HIST_COLROW  8              /* testate delle due colonne YOU/AI   */
+#define HIST_ROW     9
+#define HIST_ROWS    11
 #define PROMPT_ROW 20
 #define MSG_ROW    21
 #define OVER_ROW   22
@@ -96,12 +112,17 @@ static const unsigned char promoType[4] = { KNIGHT, BISHOP, ROOK, QUEEN };
 #define PANEL_W    13
 
 #define COL_TITLE  COLOR_YELLOW      /* titoli */
-#define COL_KEY    COLOR_LIGHTGREEN  /* tasti 1/2/3 */
+#define COL_KEY    COLOR_LIGHTGREEN  /* cursore dei menu */
 #define COL_HINT   COLOR_GRAY2       /* righe di aiuto, versione */
+
+/* cursore dei menu: freccia disegnata sul glyph '<' (0x3C), mai usato
+ * dai testi (vedi cursorArrow in install_charset) */
+#define CURSOR_CHR 0x3C
 
 #define KB_COL     7                 /* prima colonna del testo digitato */
 
 #define FAME_PER_PAGE 10
+#define EX_PER_PAGE   10             /* esercizi per pagina del menu */
 #define LIST_STEP     2              /* righe tra una voce e l'altra */
 
 /* ---- stato locale (solo display) ---- */
@@ -116,7 +137,7 @@ static u8 pendSan[8];               /* SAN della mossa in attesa di conferma */
 
 /* partite famose: mantieni allineato con FAME_COUNT in esp32/famous_games.h
  * (le etichette sono solo per il menu C64; le mosse stanno sull'ESP32;
- * il numero di tasto lo aggiunge ask_fame) */
+ * la voce e' scelta a cursore da ask_fame) */
 #define FAME_N 30
 static const char * const fameLabel[FAME_N] = {
     "ANDERSSEN-KIESERITZKY 1851",
@@ -152,10 +173,11 @@ static const char * const fameLabel[FAME_N] = {
 };
 #define FAME_PAGES ((FAME_N + FAME_PER_PAGE - 1) / FAME_PER_PAGE)
 
-/* finali in corso: indice (0xFF = partita normale). Serve a undo e resync:
- * la board locale va ricostruita dalla posizione del finale, non da quella
- * di partenza. Allineato con endActive sull'ESP32. */
-static u8 endActive = 0xFF;
+/* esercizi in corso: indice (0xFF = partita normale). Serve a undo e resync:
+ * la board locale va ricostruita dalla posizione dell'esercizio, non da quella
+ * di partenza. Allineato con endActive sull'ESP32 (che ri usa per gli
+ * esercizi). */
+static u8 exActive = 0xFF;
 
 static u8 humanColor;
 static u8 level;
@@ -166,7 +188,6 @@ static u8 h1, h2;
 static u8 joyCursor;                /* casa 0x88 del cursore */
 static u8 joyFrom;                  /* casa selezionata (0xFF = nessuna) */
 
-static char aiMove[8];              /* ultima mossa del computer (e2-e4) */
 static u8 hasAiMove;                /* 1 = c'e' una mossa del computer da mostrare */
 static s16 aiScore;
 static u8 aiDepth;
@@ -175,13 +196,16 @@ static u8 checkFlag;                /* 0 = nessuno, 1 = sei sotto scacco,
 static u8 drawNote;                 /* 0 = nessuna, 1 = 50 mosse,
                                        2 = posizione ripetuta (reclamabili) */
 static u8 emptyBoard;               /* 1 = scacchiera senza pezzi (menu) */
-static u8 g_wantNew;                /* scelta dell'utente a fine partita */
+
+/* Chess960: layout corrente (tipi 2..6 per la traversa bianca a1..h1).
+ * start960[0] = 0 nessun 960; resta impostato per tutta la partita perche'
+ * undo e resync ricostruiscono la board locale dalla posizione iniziale. */
+static u8 start960[8];
 
 /* timer (jiffy): segmento aperto = l'orologio corre per quel lato */
 #define SEG_PLAYER 0
 #define SEG_AI     1
-static u32 plBase, aiBase;          /* jiffy accumulati nei segmenti chiusi */
-static u32 segT0;                   /* clock() di apertura del segmento */
+static u32 plSec, aiSec;            /* secondi accumulati nei segmenti chiusi */
 static u8  segWho;                  /* SEG_PLAYER o SEG_AI */
 
 /* snapshot per la mossa del giocatore: visibile subito, ripristinata
@@ -367,10 +391,12 @@ static u8 to_screen(char c)
         case ',': return 0x2C;
         case '/': return 0x2F;
         case '=': return 0x1F;
+        case '+': return 0x2B;
         case '!': return 0x21;
         case '(': return 0x28;
         case ')': return 0x29;
         case '?': return 0x3F;
+        case '\'': return 0x27;
         default:  return 0x20;
     }
 }
@@ -419,20 +445,21 @@ static void scr_clear(void)
     }
 }
 
-/* voce "tasto testo": il testo viene troncato a maxx, quindi non puo'
- * mai finire sulla scacchiera (pannello) o a capo (schermo intero) */
-static void put_item(u8 y, char key, const char *txt, u8 color, u8 maxx)
+/* voce di menu: colonna 0 = cursore (freccia se selezionata, spazio altrimenti);
+ * il testo viene troncato a maxx, quindi non puo' mai finire sulla
+ * scacchiera (pannello) o a capo (schermo intero) */
+static void put_item(u8 y, u8 selected, const char *txt, u8 color, u8 maxx)
 {
     u8 x = 2;
-    scr_put(0, y, to_screen(key), COL_KEY);
+    scr_put(0, y, selected ? CURSOR_CHR : 0x20, COL_KEY);
     while (*txt && x < maxx) {
         scr_put(x, y, to_screen(*txt), color);
         x++;
         txt++;
     }
 }
-#define menu_item(y,k,t,c) put_item((y),(k),(t),(c),PANEL_W)
-#define list_item(y,k,t)   put_item((y),(k),(t),COLOR_WHITE,40)
+#define menu_item(y,s,t,c) put_item((y),(s),(t),(c),PANEL_W)
+#define list_item(y,s,t)   put_item((y),(s),(t),COLOR_WHITE,40)
 
 /* svuota il pannello sinistro sotto il titolo: niente residui */
 static void menu_clear(void)
@@ -519,6 +546,18 @@ static void sfx_gameover(void)
 /* charset custom                                                     */
 /* ================================================================== */
 
+/* freccia del cursore menu (verticalmente centrata) */
+static const unsigned char cursorArrow[8] = {
+    0x40, 0x60, 0x70, 0x78, 0x78, 0x70, 0x60, 0x40
+};
+
+/* freccia dei suggerimenti: sostituisce il glifo 0x1F, cioè il '+' grande
+ * a 8 pixel con cui to_screen('=') disegna gli '=' dei testi "u=undo",
+ * "Q=MENU" e dei footer dei menu */
+static const unsigned char hintArrow[8] = {
+    0x00, 0x00, 0x10, 0x18, 0x7C, 0x18, 0x10, 0x00
+};
+
 static void install_charset(void)
 {
     u8 t, cell, i, c;
@@ -530,6 +569,15 @@ static void install_charset(void)
     /* font testo: solo i glyph 0x00-0x3F (A-Z, cifre, punteggiatura) */
     for (j = 0; j < 512; j++)
         POKE((u16)(CHR_BASE + j), font_writer[j]);
+
+    /* cursore dei menu: freccia al posto del glyph '<' (mai usato) */
+    for (i = 0; i < 8; i++)
+        POKE((u16)(CHR_BASE + CURSOR_CHR * 8 + i), cursorArrow[i]);
+
+    /* suggerimenti: freccia al posto del glifo '=' (il '+' grande a 8
+     * pixel di "u=undo", "Q=MENU" e dei footer dei menu) */
+    for (i = 0; i < 8; i++)
+        POKE((u16)(CHR_BASE + 0x1F * 8 + i), hintArrow[i]);
 
     /* blocco solido al glyph 0xE0: case vuote (tutti i bit a 1 =
      * colore casa dal color RAM) */
@@ -556,22 +604,29 @@ static void install_charset(void)
 static void new_board_local(void) {
     u8 i;
     memset(lboard, 0, sizeof(lboard));
-    lboard[0]  = MAKE_PIECE(ROOK, WHITE);
-    lboard[1]  = MAKE_PIECE(KNIGHT, WHITE);
-    lboard[2]  = MAKE_PIECE(BISHOP, WHITE);
-    lboard[3]  = MAKE_PIECE(QUEEN, WHITE);
-    lboard[4]  = MAKE_PIECE(KING, WHITE);
-    lboard[5]  = MAKE_PIECE(BISHOP, WHITE);
-    lboard[6]  = MAKE_PIECE(KNIGHT, WHITE);
-    lboard[7]  = MAKE_PIECE(ROOK, WHITE);
-    lboard[112] = MAKE_PIECE(ROOK, BLACK);
-    lboard[113] = MAKE_PIECE(KNIGHT, BLACK);
-    lboard[114] = MAKE_PIECE(BISHOP, BLACK);
-    lboard[115] = MAKE_PIECE(QUEEN, BLACK);
-    lboard[116] = MAKE_PIECE(KING, BLACK);
-    lboard[117] = MAKE_PIECE(BISHOP, BLACK);
-    lboard[118] = MAKE_PIECE(KNIGHT, BLACK);
-    lboard[119] = MAKE_PIECE(ROOK, BLACK);
+    if (start960[0]) {
+        for (i = 0; i < 8; i++) {
+            lboard[i] = MAKE_PIECE(start960[i], WHITE);
+            lboard[112 + i] = MAKE_PIECE(start960[i], BLACK);
+        }
+    } else {
+        lboard[0]  = MAKE_PIECE(ROOK, WHITE);
+        lboard[1]  = MAKE_PIECE(KNIGHT, WHITE);
+        lboard[2]  = MAKE_PIECE(BISHOP, WHITE);
+        lboard[3]  = MAKE_PIECE(QUEEN, WHITE);
+        lboard[4]  = MAKE_PIECE(KING, WHITE);
+        lboard[5]  = MAKE_PIECE(BISHOP, WHITE);
+        lboard[6]  = MAKE_PIECE(KNIGHT, WHITE);
+        lboard[7]  = MAKE_PIECE(ROOK, WHITE);
+        lboard[112] = MAKE_PIECE(ROOK, BLACK);
+        lboard[113] = MAKE_PIECE(KNIGHT, BLACK);
+        lboard[114] = MAKE_PIECE(BISHOP, BLACK);
+        lboard[115] = MAKE_PIECE(QUEEN, BLACK);
+        lboard[116] = MAKE_PIECE(KING, BLACK);
+        lboard[117] = MAKE_PIECE(BISHOP, BLACK);
+        lboard[118] = MAKE_PIECE(KNIGHT, BLACK);
+        lboard[119] = MAKE_PIECE(ROOK, BLACK);
+    }
     for (i = 0; i < 8; i++) {
         lboard[16 + i] = MAKE_PIECE(PAWN, WHITE);
         lboard[96 + i] = MAKE_PIECE(PAWN, BLACK);
@@ -580,17 +635,17 @@ static void new_board_local(void) {
     lep = -1;
 }
 
-/* board locale dalla posizione iniziale del finale idx (dati generati,
+/* board locale dalla posizione iniziale dell'esercizio idx (dati generati,
  * a8..h1): la struttura e' la stessa di new_board_local */
-static void end_load_local(u8 idx) {
+static void ex_load_local(u8 idx) {
     u8 i;
 
     memset(lboard, 0, sizeof(lboard));
     for (i = 0; i < 64; i++) {
-        u8 p = endBoard[idx][i];
+        u8 p = exBoard[idx][i];
         if (p) lboard[(u8)(((7 - (i >> 3)) << 4) | (i & 7))] = p;
     }
-    lside = endSide[idx];
+    lside = exSide[idx];
     lep = -1;
 }
 
@@ -603,6 +658,9 @@ static void apply_move_local(u16 m) {
     u8 p     = lboard[from];
     u8 pt    = PT(p);
     u8 pc    = PC(p);
+    u8 cap   = lboard[to];   /* contenuto PRIMA della mossa: serve alla
+                              * decodifica dell'arrocco 960 (re -> torre),
+                              * perche' lboard[to] viene subito sovrascritto */
 
     lboard[to]   = p;
     lboard[from] = EMPTY;
@@ -625,6 +683,17 @@ static void apply_move_local(u16 m) {
             lboard[(u8)(to + 1)] = lboard[(u8)(to - 2)];
             lboard[(u8)(to - 2)] = EMPTY;
         }
+    } else if (pt == KING && PT(cap) == ROOK && PC(cap) == pc) {
+        /* arrocco 960 (e classico come lo manda il motore): il re arriva
+         * sulla colonna g/c e la torre lo scavalca; la torre si sposta
+         * prima del re perche' kt puo' coincidere con to (torre che
+         * parte dalla colonna c/g) */
+        u8 wing = (u8)((to & 7) > (from & 7));
+        u8 kt = (u8)((from & 0x70) | (wing ? 6 : 2));
+        u8 rt = (u8)((from & 0x70) | (wing ? 5 : 3));
+        lboard[to] = EMPTY;
+        lboard[kt] = MAKE_PIECE(KING, pc);
+        lboard[rt] = MAKE_PIECE(ROOK, pc);
     }
 
     lside ^= 1;
@@ -660,15 +729,21 @@ static u8 piece_code(u8 p, u8 cr, u8 cc)
     return (u8)(base + t * 9 + cr * 3 + cc);
 }
 
-/* colore della casa: giallo = destinazione ultima mossa o selezione,
-   cyan = cursore joystick, altrimenti chiaro/scuro a scacchiera */
+/* colore della casa: giallo = selezione del giocatore o la sua ultima
+   mossa, rosa = ultima mossa dell'AI, cyan = cursore joystick,
+   altrimenti chiaro/scuro a scacchiera. Chi ha mosso per ultimo si ricava
+   da lside (chi e' al tratto adesso e' sempre il contrario dell'ultimo che
+   ha mosso, in ogni punto in cui h2 e' significativo). */
 static u8 square_color(u8 sq)
 {
     u8 rank = (u8)(sq >> 4);
     u8 file = (u8)(sq & 7);
 
     if (!emptyBoard) {
-        if (sq == h2 || sq == joyFrom) return COLOR_YELLOW;
+        if (sq == joyFrom) return COLOR_YELLOW;
+        if (sq == h2)
+            return (u8)(((u8)(lside ^ 1)) == humanColor ? COLOR_YELLOW
+                                                        : COLOR_LIGHTRED);
         if (sq == joyCursor) return COLOR_CYAN;
     }
     return (u8)(((rank + file) & 1) ? COLOR_GRAY3 : COLOR_BLUE);
@@ -704,7 +779,7 @@ static void draw_board(void)
 
     scr_clear();
     scr_puts(0, 0, "ESP32CHESS", COL_TITLE);
-    scr_puts(11, 0, "V18", COL_HINT);  /* marcatore build: se non appare,
+    scr_puts(11, 0, "V24", COL_HINT);  /* marcatore build: se non appare,
                                             sulla C64 gira un .prg vecchio */
 
     if (!emptyBoard)
@@ -733,41 +808,91 @@ static void paint_sq(u8 sq)
 }
 
 /* ================================================================== */
-/* timer                                                               */
+/* timer: TOD delle due CIA                                            */
 /* ================================================================== */
 
-static u32 player_ticks(void)
+/* CIA1 TOD ($DC08-$DC0B) = cronometro YOU, CIA2 TOD ($DD08-$DD0B) = AI.
+ * Il TOD gira a 50 Hz (PAL) e conta in BCD: decimi, secondi, minuti, ore
+ * (bit 7 = PM). All'apertura di un segmento si azzera il TOD di chi e' al
+ * tratto (con CRB bit 7 = 0 la scrittura imposta l'ora; scrivendo le ore
+ * il conteggio parte) e alla chiusura si legge e accumula in secondi.
+ * Lettura: le ore per prime (congelano i contatori), i decimi per ultimi
+ * (li sbloccano). Il segmento in corso e' direttamente la lettura TOD:
+ * l'azzeramento e' 0 (le ore a 0 si leggono come 12 AM, che con %12 vale
+ * 0). Un segmento oltre le 24 ore riparte da zero: non e' un caso reale. */
+#define CIA1_TOD 0xDC08
+#define CIA2_TOD 0xDD08
+
+static u8 bcd2bin(u8 v)
 {
-    return plBase + (segWho == SEG_PLAYER ? (u32)clock() - segT0 : 0UL);
+    return (u8)((v >> 4) * 10 + (v & 0x0F));
 }
 
-static u32 ai_ticks(void)
+static u32 tod_secs(u16 base)
 {
-    return aiBase + (segWho == SEG_AI ? (u32)clock() - segT0 : 0UL);
+    u8 h = PEEK((u16)(base + 3));   /* ore: congela i contatori */
+    u8 m = PEEK((u16)(base + 2));
+    u8 s = PEEK((u16)(base + 1));
+    u32 t;
+
+    (void)PEEK(base);               /* decimi: sblocca i contatori */
+    t = (u32)(bcd2bin((u8)(h & 0x3F)) % 12) * 3600UL
+      + (u32)bcd2bin(m) * 60UL + (u32)bcd2bin(s);
+    if (h & 0x80) t += 43200UL;
+    return t;
+}
+
+static void tod_start(u16 base)
+{
+    u16 crb = (u16)(base + 7);
+    POKE(crb, (u8)(PEEK(crb) & 0x7F));  /* bit 7 = 0: scrivere = impostare */
+    POKE(base, 0);                      /* decimi */
+    POKE((u16)(base + 1), 0);           /* secondi */
+    POKE((u16)(base + 2), 0);           /* minuti */
+    POKE((u16)(base + 3), 0);           /* ore: fa partire il conteggio */
+}
+
+static u32 player_secs(void)
+{
+    return plSec + (segWho == SEG_PLAYER ? tod_secs(CIA1_TOD) : 0UL);
+}
+
+static u32 ai_secs(void)
+{
+    return aiSec + (segWho == SEG_AI ? tod_secs(CIA2_TOD) : 0UL);
 }
 
 /* chiude il segmento corrente (se diverso) e apre quello di who */
 static void seg_open(u8 who)
 {
     if (segWho == who) return;
-    if (segWho == SEG_PLAYER) plBase += (u32)clock() - segT0;
-    else                      aiBase += (u32)clock() - segT0;
-    segT0 = (u32)clock();
+    if (segWho == SEG_PLAYER) plSec += tod_secs(CIA1_TOD);
+    else                      aiSec += tod_secs(CIA2_TOD);
     segWho = who;
+    tod_start(who == SEG_PLAYER ? CIA1_TOD : CIA2_TOD);
 }
 
-/* m:ss da jiffy */
-static void scr_time(u8 x, u8 y, u32 j, u8 color)
+/* azzera entrambi i cronometri (nuova partita / replay / esercizio) */
+static void timers_reset(void)
 {
-    unsigned int m = (unsigned int)((j / 3600UL) % 100);
-    char b[7];
+    plSec = aiSec = 0;
+    segWho = SEG_PLAYER;
+    tod_start(CIA1_TOD);
+    tod_start(CIA2_TOD);
+}
+
+/* m:ss da secondi */
+static void scr_time(u8 x, u8 y, u32 s, u8 color)
+{
+    unsigned int m = (unsigned int)((s / 60UL) % 100);
+    char b[6];
     u8 i = 0;
 
     if (m >= 10) b[i++] = (char)('0' + m / 10);
     b[i++] = (char)('0' + (m % 10));
     b[i++] = ':';
-    b[i++] = (char)('0' + ((j / 600UL) % 6));
-    b[i++] = (char)('0' + ((j / 60UL) % 10));
+    b[i++] = (char)('0' + ((s % 60UL) / 10UL));
+    b[i++] = (char)('0' + (s % 10UL));
     b[i] = 0;
     scr_blank(x, y, 6, COLOR_BLACK);
     scr_puts(x, y, b, color);
@@ -776,9 +901,9 @@ static void scr_time(u8 x, u8 y, u32 j, u8 color)
 static void show_timers(void)
 {
     scr_puts(0, TIME_YOU_ROW, "YOU", COLOR_WHITE);
-    scr_time(4, TIME_YOU_ROW, player_ticks(), COLOR_WHITE);
+    scr_time(4, TIME_YOU_ROW, player_secs(), COLOR_WHITE);
     scr_puts(0, TIME_AI_ROW, "AI", COLOR_WHITE);
-    scr_time(4, TIME_AI_ROW, ai_ticks(), COLOR_WHITE);
+    scr_time(4, TIME_AI_ROW, ai_secs(), COLOR_WHITE);
 }
 
 /* ================================================================== */
@@ -799,12 +924,20 @@ static void msg_hold(void)
     scr_blank(0, MSG_ROW, PANEL_W, COLOR_BLACK);
 }
 
+/* avviso nella riga dedicata (scacco/patta reclamabile): usato anche dal
+ * replay, dove il pannello AI/val/prof non si disegna (c'e' il nome della
+ * partita sotto il titolo) */
+static void show_check_note(void)
+{
+    if (checkFlag == 1) scr_puts(0, CHECK_ROW, "SCACCO!", COLOR_LIGHTRED);
+    else if (checkFlag == 2) scr_puts(0, CHECK_ROW, "SCACCO!", COLOR_YELLOW);
+    else if (drawNote == 1) scr_puts(0, CHECK_ROW, "50 MOSSE", COLOR_YELLOW);
+    else if (drawNote == 2) scr_puts(0, CHECK_ROW, "RIPETIZIONE", COLOR_YELLOW);
+    else scr_blank(0, CHECK_ROW, PANEL_W, COLOR_BLACK);
+}
+
 static void show_status(void)
 {
-    scr_blank(0, MOVE_ROW, PANEL_W, COLOR_BLACK);
-    scr_puts(0, MOVE_ROW, "AI:", COLOR_WHITE);
-    if (hasAiMove) scr_puts(4, MOVE_ROW, aiMove, COLOR_YELLOW);
-
     scr_blank(0, VAL_ROW, PANEL_W, COLOR_BLACK);
     scr_puts(0, VAL_ROW, "val", COLOR_WHITE);
     if (hasAiMove) scr_snum(4, VAL_ROW, aiScore, COLOR_WHITE);
@@ -813,11 +946,7 @@ static void show_status(void)
     scr_puts(0, DEPTH_ROW, "d", COLOR_WHITE);
     if (hasAiMove) scr_unum(2, DEPTH_ROW, (unsigned int)aiDepth, COLOR_WHITE);
 
-    if (checkFlag == 1) scr_puts(0, CHECK_ROW, "SCACCO!", COLOR_LIGHTRED);
-    else if (checkFlag == 2) scr_puts(0, CHECK_ROW, "SCACCO!", COLOR_YELLOW);
-    else if (drawNote == 1) scr_puts(0, CHECK_ROW, "50 MOSSE", COLOR_YELLOW);
-    else if (drawNote == 2) scr_puts(0, CHECK_ROW, "RIPETIZIONE", COLOR_YELLOW);
-    else scr_blank(0, CHECK_ROW, PANEL_W, COLOR_BLACK);
+    show_check_note();
 }
 
 /* ================================================================== */
@@ -890,6 +1019,11 @@ static void san_of_move(u16 m, char *buf)
         strcpy(buf, (to > from) ? "O-O" : "O-O-O");
         return;
     }
+    if (pt == KING && (to & 0x70) == (from & 0x70) &&
+        PT(lboard[to]) == ROOK && PC(lboard[to]) == pc) {
+        strcpy(buf, ((to & 7) > (from & 7)) ? "O-O" : "O-O-O");
+        return;
+    }
 
     if (pt != PAWN) {
         /* altre case con un pezzo equivalente che puo' andare su `to`:
@@ -954,11 +1088,13 @@ static int line_put(char *line, int pos, const u8 *s, int max, int maxc)
 
 static void show_history(void)
 {
-    char line[24];
+    char line[9];
     u16 npairs, first, pn;
     u8 row, pos, num;
 
     scr_puts(0, HIST_HEAD, "MOSSE u=undo", COLOR_WHITE);
+    scr_puts(0, HIST_COLROW, "YOU", COLOR_WHITE);
+    scr_puts(7, HIST_COLROW, "AI", COLOR_WHITE);
     for (row = 0; row < HIST_ROWS; row++)
         scr_blank(0, HIST_ROW + row, PANEL_W, COLOR_BLACK);
 
@@ -973,13 +1109,18 @@ static void show_history(void)
         if (num >= 10)  line[pos++] = (char)('0' + (num / 10) % 10);
         line[pos++] = (char)('0' + num % 10);
         line[pos++] = '.';
-        pos = line_put(line, pos, histSan[pn * 2], PANEL_W, 8);
-        if (pn * 2 + 1 < histN && pos < PANEL_W) {
-            line[pos++] = ' ';
-            pos = line_put(line, pos, histSan[pn * 2 + 1], PANEL_W, 8);
-        }
+        pos = line_put(line, pos, histSan[pn * 2], sizeof(line) - 1,
+                       (int)(7 - pos));
         line[pos] = 0;
         scr_puts(0, HIST_ROW + row, line, COLOR_WHITE);
+        if (pn * 2 + 1 < histN) {
+            char rb[7];
+            u8 k;
+            for (k = 0; k < 6 && histSan[pn * 2 + 1][k]; k++)
+                rb[k] = (char)histSan[pn * 2 + 1][k];
+            rb[k] = 0;
+            scr_puts(7, HIST_ROW + row, rb, COLOR_WHITE);
+        }
     }
 }
 
@@ -1022,11 +1163,19 @@ static void ui_apply_move(u16 m)
     u8 pc = PC(p);
     u8 oh2 = h2;
     u8 capture = (u8)(lboard[to] != EMPTY);
-    u8 rookFrom = 0xFF, rookTo = 0xFF, epCap = 0xFF;
+    u8 rookFrom = 0xFF, rookTo = 0xFF, epCap = 0xFF, kingTo = 0xFF;
 
     if (t == KING && ((u8)(to - from) == 2 || (u8)(from - to) == 2)) {
         if (to > from) { rookFrom = (u8)(to + 1); rookTo = (u8)(to - 1); }
         else           { rookFrom = (u8)(to - 2); rookTo = (u8)(to + 1); }
+        capture = 0;
+    } else if (t == KING && PT(lboard[to]) == ROOK && PC(lboard[to]) == pc) {
+        /* 960: re -> casa della propria torre; il re atterra su g/c */
+        u8 wing = (u8)((to & 7) > (from & 7));
+        rookFrom = to;
+        rookTo = (u8)((from & 0x70) | (wing ? 5 : 3));
+        kingTo = (u8)((from & 0x70) | (wing ? 6 : 2));
+        capture = 0;
     } else if (t == PAWN && lboard[to] == EMPTY && (to & 7) != (from & 7)) {
         epCap = (u8)(to + (pc == WHITE ? -16 : 16));
         capture = 1;
@@ -1046,6 +1195,7 @@ static void ui_apply_move(u16 m)
     drawnSq[drawnN++] = from;
     drawnSq[drawnN++] = to;
     if (rookFrom != 0xFF) { drawnSq[drawnN++] = rookFrom; drawnSq[drawnN++] = rookTo; }
+    if (kingTo != 0xFF && kingTo != from) drawnSq[drawnN++] = kingTo;
     if (epCap != 0xFF)    drawnSq[drawnN++] = epCap;
 
     for (pc = 0; pc < drawnN; pc++)      /* pc riusato come indice */
@@ -1115,45 +1265,139 @@ static u8 joy_read_raw(void)
     return p2 ? p2 : p1;   /* 1 = premuto */
 }
 
+/* stato interno di joy_poll a livello di file: joy_reset() lo riporta a
+ * riposo dopo un'attesa di rilascio, altrimenti stable/holdT0 conservano
+ * lo stato "tenuto" e l'auto-repeat riparte subito */
+static u8 joyStable = 0;        /* ultimo stato stabile (debounced) */
+static u8 joyCand = 0;          /* stato in stabilizzazione */
+static u8 joyCandCnt = 0;
+static u8 joyPrev = 0;
+static u32 joyLastTick = 0;
+static u32 joyHoldT0 = 0;       /* inizio della tenuta dello stato stabile */
+static u32 joyLastRep = 0;      /* ultimo auto-repeat */
+
+static void joy_reset(void)
+{
+    joyStable = joyCand = joyCandCnt = joyPrev = 0;
+    joyLastTick = joyHoldT0 = joyLastRep = (u32)clock();
+}
+
+/* attende il rilascio fisico dei bottoni in mask con debounce a jiffy:
+ * servono REL_JIFFY jiffy consecutivi con nessun bottone premuto (il
+ * rimbalzo produce letture a intermittenza anche col bastone fermo) */
+#define REL_JIFFY 4
+static void joy_wait_release(u8 mask)
+{
+    u8 cnt = 0;
+    u32 last = (u32)clock();
+    for (;;) {
+        u32 now = (u32)clock();
+        if (now != last) {
+            last = now;
+            if (joy_read_raw() & mask) cnt = 0;
+            else if (cnt < REL_JIFFY) cnt++;
+            if (cnt >= REL_JIFFY) break;
+        }
+    }
+    joy_reset();
+}
+
 static u8 joy_poll(void)
 {
-    static u8 stable = 0;       /* ultimo stato stabile (debounced) */
-    static u8 cand = 0;         /* stato in stabilizzazione */
-    static u8 candCnt = 0;
-    static u8 prev = 0;
-    static u32 lastTick = 0;
-    static u32 holdT0 = 0;      /* inizio della tenuta dello stato stabile */
-    static u32 lastRep = 0;     /* ultimo auto-repeat */
     u32 now = (u32)clock();
     u8 raw = joy_read_raw();
     u8 e;
 
-    if (raw != cand) {
-        cand = raw;
-        candCnt = 0;
+    if (raw != joyCand) {
+        joyCand = raw;
+        joyCandCnt = 0;
     }
-    if (now != lastTick) {
-        lastTick = now;
-        if (candCnt < 2) candCnt++;
-        if (candCnt == 2 && stable != cand) {
-            stable = cand;      /* nuovo stato stabile: reset del repeat */
-            holdT0 = now;
-            lastRep = now;
+    if (now != joyLastTick) {
+        joyLastTick = now;
+        if (joyCandCnt < 2) joyCandCnt++;
+        if (joyCandCnt == 2 && joyStable != joyCand) {
+            joyStable = joyCand;    /* nuovo stato stabile: reset del repeat */
+            joyHoldT0 = now;
+            joyLastRep = now;
         }
     }
 
-    e = (u8)(stable & (stable ^ prev));   /* press: nuovo evento */
-    prev = stable;
+    e = (u8)(joyStable & (joyStable ^ joyPrev));  /* press: nuovo evento */
+    joyPrev = joyStable;
     if (e) return e;
 
     /* auto-repeat delle direzioni se tenute (non con il fire premuto):
      * dopo ~1/4 s di tenuta, un passo ogni ~2 jiffy */
-    if (!(stable & JB_FIRE) && (stable & 0x0F) &&
-        now - holdT0 > 15 && now - lastRep >= 2) {
-        lastRep = now;
-        return (u8)(stable & 0x0F);
+    if (!(joyStable & JB_FIRE) && (joyStable & 0x0F) &&
+        now - joyHoldT0 > 15 && now - joyLastRep >= 2) {
+        joyLastRep = now;
+        return (u8)(joyStable & 0x0F);
     }
     return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* selettore di menu a cursore                                         */
+/* ------------------------------------------------------------------ */
+
+/* eventi restituiti da menu_nav */
+#define MENU_SEL    0       /* fire (o RETURN): voce confermata */
+#define MENU_BACK   1       /* '.' o RUN-STOP: indietro          */
+#define MENU_LEFT   2       /* sinistra: pagina indietro         */
+#define MENU_RIGHT  3       /* destra o SPAZIO: pagina avanti    */
+
+typedef void (*menu_draw_t)(u8 idx, u8 selected);
+
+/* cursore su nItems voci (riga y = ys[i]): su/giu muovono con ricircolo
+ * (joystick o tasti CRSR), fire conferma, '.'/RUN-STOP esce, sinistra/
+ * destra tornano al chiamante (pagine). Il chiamante ridisegna la voce i
+ * tramite draw (selected = 1 con cursore, 0 senza). */
+static u8 menu_nav(u8 nItems, const u8 *ys, u8 *sel, menu_draw_t draw)
+{
+    u8 cur = *sel;
+
+    draw(cur, 1);
+    for (;;) {
+        int c;
+        u8 e, nxt;
+
+        if (kbhit()) {
+            c = cgetc();
+            switch (c) {
+                case 0x11: e = JB_DOWN;  break;   /* CRSR giu'  */
+                case 0x91: e = JB_UP;    break;   /* CRSR su    */
+                case 0x1D: e = JB_RIGHT; break;   /* CRSR destra*/
+                case 0x9D: e = JB_LEFT;  break;   /* CRSR sinistra*/
+                case 13: case 10: e = JB_FIRE; break;
+                case ' ':  e = JB_RIGHT; break;   /* SPAZIO = pagina */
+                case 3: case '.': return MENU_BACK;
+                default:  continue;
+            }
+        } else {
+            e = joy_poll();
+            if (!e) continue;
+            if (e & (JB_LEFT | JB_RIGHT)) {
+                /* cambio pagina: attende il rilascio reale (debounced) e
+                 * azzera lo stato di joy_poll: il rimbalzo fa leggere 0
+                 * col bastone ancora tenuto e l'auto-repeat, partendo da
+                 * stable/holdT0 vecchi, risparmierebbe altre pagine */
+                joy_wait_release((u8)(JB_LEFT | JB_RIGHT));
+            }
+        }
+
+        if (e & JB_FIRE)  { *sel = cur; return MENU_SEL; }
+        if (e & JB_LEFT)  return MENU_LEFT;
+        if (e & JB_RIGHT) return MENU_RIGHT;
+
+        nxt = cur;
+        if (e & JB_UP)   nxt = (u8)((cur + nItems - 1) % nItems);
+        if (e & JB_DOWN) nxt = (u8)((cur + 1) % nItems);
+        if (nxt != cur) {
+            draw(cur, 0);
+            cur = nxt;
+            draw(cur, 1);
+        }
+    }
 }
 
 static u16 move_from_squares(u8 from, u8 to)
@@ -1169,8 +1413,62 @@ static u16 move_from_squares(u8 from, u8 to)
     return parse_local(s);
 }
 
+/* obiettivo dell'esercizio sul MSG_ROW: richiamata a ogni ingresso in
+ * get_human_move (che prima lo svuota); in partita normale non fa nulla */
+static void show_goal(void)
+{
+    if (exActive == 0xFF) return;
+    scr_blank(0, MSG_ROW, PANEL_W, COLOR_BLACK);
+    scr_puts(0, MSG_ROW, exGoal[exActive], COL_TITLE);
+}
+
+/* soluzione dell'esercizio ('v'): prima parte sul PROMPT_ROW dopo "SOL:"
+ * (fino a 9 caratteri, spezzata preferibilmente su uno spazio), resto sul
+ * MSG_ROW; i mati hanno al piu' 3 semimosse, quindi entrano. Sugli
+ * esercizi tecnici non c'e' una linea fissa: tocca trovarla. Resta a
+ * schermo finche' non si preme un tasto, poi si riparte dal prompt. */
+static void show_solution(void)
+{
+    const char *s;
+    char part2[14];
+    u8 len = 0, brk, i, l2;
+
+    if (exActive == 0xFF) return;
+    s = exSol[exActive];
+    if (s[0] == '-') {
+        put_msg("TROVALA TU!", COL_TITLE);
+        return;
+    }
+    while (s[len]) len++;
+
+    brk = (u8)((len <= 9) ? len : 9);
+    for (i = 0; i < brk; i++)
+        if (s[i] == ' ') { brk = i; break; }
+    l2 = 0;
+    if (brk < len) {
+        l2 = (u8)(len - brk - 1);
+        if (l2 > 13) l2 = 13;
+        for (i = 0; i < l2; i++)
+            part2[i] = s[brk + 1 + i];
+    }
+    part2[l2] = 0;
+
+    scr_blank(0, PROMPT_ROW, PANEL_W, COLOR_BLACK);
+    scr_blank(0, MSG_ROW, PANEL_W, COLOR_BLACK);
+    scr_puts(0, PROMPT_ROW, "SOL:", COLOR_WHITE);
+    {
+        char part1[10];
+        for (i = 0; i < brk; i++) part1[i] = s[i];
+        part1[brk] = 0;
+        scr_puts(4, PROMPT_ROW, part1, COLOR_YELLOW);
+    }
+    if (brk < len) scr_puts(0, MSG_ROW, part2, COLOR_YELLOW);
+    (void)cgetc();
+}
+
 /* input della mossa umana: tastiera (e2e4) oppure joystick (cursore).
-   Ritorna la mossa scelta, MOVE_UNDO per 'u', MOVE_NONE per uscire. */
+   Ritorna la mossa scelta, MOVE_UNDO per 'u', MOVE_SOL per 'v',
+   MOVE_NONE per uscire. */
 static u16 get_human_move(void)
 {
     char kb[8];
@@ -1182,6 +1480,7 @@ static u16 get_human_move(void)
     scr_blank(0, PROMPT_ROW, PANEL_W, COLOR_BLACK);
     scr_blank(0, MSG_ROW, PANEL_W, COLOR_BLACK);
     scr_puts(0, PROMPT_ROW, "MOSSA:", COLOR_WHITE);
+    show_goal();
 
     joyCursor = find_king(lside);
     joyFrom = 0xFF;
@@ -1196,12 +1495,13 @@ static u16 get_human_move(void)
 
         if (kbhit()) {
             c = cgetc();
+            if (c == 'u' || c == 'U') return MOVE_UNDO;   /* undo immediato */
+            if ((c == 'v' || c == 'V') && exActive != 0xFF)
+                return MOVE_SOL;                          /* soluzione esercizio */
             if (c == 13 || c == 10) {
                 u16 mv;
                 if (klen == 0) continue;
                 kb[klen] = 0;
-                if (klen == 1 && (kb[0] == 'u' || kb[0] == 'U'))
-                    return MOVE_UNDO;
                 mv = parse_local(kb);
                 if (mv != MOVE_NONE) return mv;
                 put_msg("MOSSA ERRATA", COLOR_LIGHTRED);
@@ -1219,7 +1519,7 @@ static u16 get_human_move(void)
                 }
                 continue;
             }
-            if (c == 3 || c == '.') return MOVE_NONE;
+            if (c == 3 || c == '.' || c == 'q' || c == 'Q') return MOVE_NONE;
             if (klen < 5) {
                 scr_put((u8)(KB_COL + klen), PROMPT_ROW, to_screen((char)c), COLOR_WHITE);
                 kb[klen++] = (char)c;
@@ -1364,8 +1664,8 @@ static unsigned char read_over_tail(unsigned char *reason, unsigned char *winner
     return 1;
 }
 
-/* Mostra il risultato e chiede cosa fare; esita in g_wantNew (1 = nuova
- * partita). Il programma NON esce piu' in silenzio a BASIC dopo la partita. */
+/* Mostra il risultato; l'unica via d'uscita e' Q, che riporta al menu
+ * principale. Il chiamante sa che dopo show_game_over si torna al menu. */
 static void show_game_over(u8 reason, u8 winner) {
     static const char *rtxt[5] = {
         "SCACCO MATTO", "STALLO", "75 MOSSE", "RIPETIZIONE", "MATERIALE"
@@ -1388,12 +1688,11 @@ static void show_game_over(u8 reason, u8 winner) {
                  winner == WINNER_WHITE ? "BIANCO VINCE" : "NERO VINCE", COLOR_YELLOW);
     else
         scr_puts(0, OVER_WHO_ROW, "PATTA", COLOR_YELLOW);
-    scr_puts(0, OVER_KEY_ROW, "N=NUOVA Q=ESC", COLOR_WHITE);
+    scr_puts(0, OVER_KEY_ROW, "Q=MENU", COLOR_WHITE);
 
     for (;;) {
         c = cgetc();
-        if (c == 'n' || c == 'N') { g_wantNew = 1; return; }
-        if (c == 'q' || c == 'Q') { g_wantNew = 0; return; }
+        if (c == 'q' || c == 'Q') return;
     }
 }
 
@@ -1435,11 +1734,6 @@ static unsigned char recv_best_payload(void) {
     if (flags & F_DRAW50)       drawNote = 1;
     else if (flags & F_DRAWREP) drawNote = 2;
 
-    memcpy(aiMove, pendSan, sizeof(aiMove));
-    if (checkFlag) {
-        u8 l = (u8)strlen(aiMove);
-        if (l < sizeof(aiMove) - 1) { aiMove[l] = '+'; aiMove[l + 1] = 0; }
-    }
     hasAiMove = 1;
 
     show_status();
@@ -1455,8 +1749,8 @@ static unsigned char recv_best_payload(void) {
 }
 
 /* Legge la risposta del computer a NEW_GAME/GO (dopo l'eventuale ACK).
- * Ritorna 0 ok, 1 partita finita (show_game_over ha chiesto nuova/esci),
- * 2 errore di link. */
+ * Ritorna 0 ok, 1 partita finita (mostrato il risultato, l'utente ha
+ * premuto Q), 2 errore di link. */
 static unsigned char recv_engine_move(void) {
     int r;
     unsigned char reason, winner;
@@ -1487,9 +1781,7 @@ static unsigned char start_new_game(void) {
     checkFlag = 0;
     joyFrom = 0xFF;
     joyCursor = 0xFF;
-    plBase = aiBase = 0;
-    segT0 = (u32)clock();
-    segWho = SEG_PLAYER;
+    timers_reset();
     draw_board();
 
     drain_link();
@@ -1527,7 +1819,7 @@ static unsigned char resync_board(void) {
     if (n > 400) { link_error(); return 0; }
 
     histN = 0;
-    if (endActive != 0xFF) end_load_local(endActive);
+    if (exActive != 0xFF) ex_load_local(exActive);
     else                   new_board_local();
     for (i = 0; i < n; i++) {
         b = comm_rx_byte(RX_TIMEOUT_BYTE); if (b < 0) { link_error(); return 0; }
@@ -1575,9 +1867,13 @@ static unsigned char recover_link(void) {
     return 0;
 }
 
-/* Ritorna 0 ok, 1 se il collegamento e' morto (game_loop deve uscire). */
+/* Ritorna 0 ok, 1 se il collegamento e' morto (game_loop torna al menu). */
 static unsigned char do_undo(void) {
     u16 i;
+    u8 r, f, sq;
+    static u8 before[128];            /* board 0x88 prima dell'undo */
+    u8 oh2 = h2, oFrom = joyFrom, oCur = joyCursor;
+
     if (histN < 2) {
         put_msg("NIENTE UNDO", COLOR_LIGHTRED);
         sfx_error();
@@ -1587,8 +1883,10 @@ static unsigned char do_undo(void) {
         return recover_link() ? 0 : 1;
     (void)wait_ack();
 
+    memcpy(before, lboard, sizeof(lboard));
+
     histN -= 2;
-    if (endActive != 0xFF) end_load_local(endActive);
+    if (exActive != 0xFF) ex_load_local(exActive);
     else                   new_board_local();
     for (i = 0; i < histN; i++) apply_move_local(hist[i]);
     if (histN) {
@@ -1600,7 +1898,21 @@ static unsigned char do_undo(void) {
     hasAiMove = 0;
     checkFlag = 0;
     drawNote = 0;
-    draw_board();
+    joyFrom = 0xFF;
+    joyCursor = 0xFF;
+
+    /* ridisegno solo delle case toccate dall'undo: pezzi spostati o
+     * catturati (arrocco ed en passant compresi, la differenza board/board
+     * li copre) piu' le evidenziazioni spostate (vecchia e nuova ultima
+     * mossa, selezione del giocatore, cursore joystick) */
+    for (r = 0; r < 8; r++) {
+        for (f = 0; f < 8; f++) {
+            sq = (u8)((r << 4) | f);
+            if (before[sq] != lboard[sq] || sq == oh2 || sq == h2 ||
+                sq == oFrom || sq == oCur)
+                draw_square(sq);
+        }
+    }
     show_history();
     show_status();
     show_timers();
@@ -1611,52 +1923,138 @@ static unsigned char do_undo(void) {
 /* partite famose: replay con l'archivio dell'ESP32                    */
 /* ================================================================== */
 
-/* Sottomenu: 3 pagine da 10 a tutto schermo; 1-9 e 0 selezionano,
- * SPAZIO pagina avanti, '.' o RUN-STOP indietro. Ritorna 0..29 o 0xFF
+/* Sottomenu: 3 pagine da 10 a tutto schermo; il cursore si muove con
+ * su/giu del joystick e si conferma con fire; sinistra/destra (o SPAZIO)
+ * cambiano pagina, '.' o RUN-STOP indietro. Ritorna 0..FAME_N-1 o 0xFF
  * se l'utente ripensa. */
+static u8 famePage;                    /* pagina corrente (per fame_item_draw) */
+
+static void fame_item_draw(u8 i, u8 selected)
+{
+    u8 first = (u8)(famePage * FAME_PER_PAGE);
+
+    if ((u8)(first + i) < FAME_N)
+        list_item((u8)(3 + LIST_STEP * i), selected, fameLabel[first + i]);
+}
+
 static void fame_draw(u8 page)
 {
     u8 i, first = (u8)(page * FAME_PER_PAGE), cnt = FAME_PER_PAGE;
 
     if ((u8)(first + cnt) > FAME_N) cnt = (u8)(FAME_N - first);
-    list_header("PARTITE FAMOSE", "SPAZIO=PAGINA  .=INDIETRO");
+    list_header("PARTITE FAMOSE", "SU/GIU=VOCE  SIN/DES=PAGINA .=INDIETRO");
     scr_put(37, 0, to_screen((char)('1' + page)), COL_HINT);
     scr_put(38, 0, to_screen('/'), COL_HINT);
     scr_put(39, 0, to_screen((char)('0' + FAME_PAGES)), COL_HINT);
     for (i = 0; i < cnt; i++)
-        list_item((u8)(3 + LIST_STEP * i), (char)(i == 9 ? '0' : '1' + i),
-                  fameLabel[first + i]);
+        fame_item_draw(i, 0);
 }
 
 static u8 ask_fame(void)
 {
-    u8 page = 0, sel;
-    int c;
+    static const u8 ys[FAME_PER_PAGE] = { 3, 5, 7, 9, 11, 13, 15, 17, 19, 21 };
+    u8 page = 0, sel = 0, n;
 
+    famePage = 0;
     fame_draw(page);
     for (;;) {
-        c = cgetc();
-        if (c == ' ') {
-            page = (u8)((page + 1) % FAME_PAGES);
-            fame_draw(page);
-            continue;
+        u8 first = (u8)(page * FAME_PER_PAGE);
+
+        n = (u8)(FAME_N - first);
+        if (n > FAME_PER_PAGE) n = FAME_PER_PAGE;
+        if (sel >= n) sel = (u8)(n - 1);
+
+        switch (menu_nav(n, ys, &sel, fame_item_draw)) {
+            case MENU_SEL:
+                return (u8)(first + sel);
+            case MENU_RIGHT:
+                page = (u8)((page + 1) % FAME_PAGES);
+                break;
+            case MENU_LEFT:
+                page = (u8)((page + FAME_PAGES - 1) % FAME_PAGES);
+                break;
+            default:                        /* MENU_BACK */
+                return 0xFF;
         }
-        if (c == 3 || c == '.') return 0xFF;
-        if (c >= '1' && c <= '9')  sel = (u8)(page * FAME_PER_PAGE + (c - '1'));
-        else if (c == '0')         sel = (u8)(page * FAME_PER_PAGE + 9);
-        else continue;
-        if (sel < FAME_N) return sel;
+        famePage = page;
+        sel = 0;
+        fame_draw(page);
     }
 }
 
-/* Riproduce la partita idx dell'archivio ESP32, una semimossa ogni ~1 s.
- * SPAZIO = pausa/riprendi, un altro tasto interrompe (torna al menu).
- * Ritorna 1 se a fine partita l'utente vuole il menu, 0 se esce. */
+/* nome della partita sotto il titolo: due righe (MOVE_ROW e la
+ * successiva), 13 caratteri per riga; si spezza su '-' o ' ' solo se
+ * entrambe le meta' entrano, altrimenti taglio secco a 13 (nessun nome
+ * viene troncato fino a 26 caratteri) */
+static void fame_show_name(u8 idx)
+{
+    char l1[14], l2[14];
+    const char *s = fameLabel[idx];
+    u8 len = 0, i, bi, bscore;
+
+    while (s[len]) len++;
+    scr_blank(0, MOVE_ROW, PANEL_W, COLOR_BLACK);
+    scr_blank(0, (u8)(MOVE_ROW + 1), PANEL_W, COLOR_BLACK);
+
+    if (len <= 13) {
+        scr_puts(0, MOVE_ROW, s, COL_TITLE);
+        return;
+    }
+
+    bi = 0xFF;
+    bscore = 0xFF;
+    for (i = 0; i < 13; i++) {
+        u8 a, b, sc;
+        if (s[i] != '-' && s[i] != ' ') continue;
+        b = (u8)(len - i - 1);
+        if (b > 13) continue;
+        a = (u8)(i + 1);
+        sc = (u8)(a > b ? a - b : b - a);
+        if (sc < bscore) { bscore = sc; bi = i; }
+    }
+    if (bi != 0xFF) {
+        u8 n1 = (u8)(bi + 1);
+        for (i = 0; i < n1; i++) l1[i] = s[i];
+        l1[n1] = 0;
+        for (i = 0; i < 13 && s[bi + 1 + i]; i++) l2[i] = s[bi + 1 + i];
+        l2[i] = 0;
+    } else {
+        for (i = 0; i < 13; i++) l1[i] = s[i];
+        l1[13] = 0;
+        for (i = 0; i < 13 && s[13 + i]; i++) l2[i] = s[13 + i];
+        l2[i] = 0;
+    }
+    scr_puts(0, MOVE_ROW, l1, COL_TITLE);
+    scr_puts(0, (u8)(MOVE_ROW + 1), l2, COL_TITLE);
+}
+
+/* evento nel replay: 1 = avanti (joystick destra / CRSR), 2 = indietro
+ * (sinistra / CRSR), 0 = esci verso il menu (Q, '.' o RUN-STOP) */
+static u8 wait_replay_event(void)
+{
+    for (;;) {
+        if (kbhit()) {
+            int c = cgetc();
+            if (c == 0x1D) return 1;
+            if (c == 0x9D) return 2;
+            if (c == 'q' || c == 'Q' || c == 3 || c == '.') return 0;
+            continue;
+        } else {
+            u8 e = joy_poll();
+            if (e & JB_RIGHT) return 1;
+            if (e & JB_LEFT)  return 2;
+        }
+    }
+}
+
+/* Riproduce la partita idx dell'archivio ESP32: solo avanzamento MANUALE,
+ * joystick destra = semimossa avanti, sinistra = semimossa indietro.
+ * Q, '.' o RUN-STOP escono verso il menu principale.
+ * Ritorna 1 se si torna al menu, 0 se il link e' morto. */
 static u8 replay_loop(u8 idx)
 {
-    u16 n, i;
+    u16 k;
     int b;
-    u8 stopped = 0;
 
     histN = 0;
     new_board_local();
@@ -1667,110 +2065,213 @@ static u8 replay_loop(u8 idx)
     joyFrom = 0xFF;
     joyCursor = 0xFF;
     draw_board();
+    fame_show_name(idx);
     show_history();
 
     drain_link();
     if (comm_tx_byte(CMD_FAME_LOAD) != 0 || comm_tx_byte(idx) != 0) {
-        link_error(); return 0;
+        link_error(); return 2;
     }
     (void)wait_ack();
-    b = comm_rx_byte(RX_TIMEOUT_BYTE); if (b < 0) { link_error(); return 0; }
-    n = (u16)b;
-    b = comm_rx_byte(RX_TIMEOUT_BYTE); if (b < 0) { link_error(); return 0; }
-    n |= (u16)b << 8;
-
-    for (i = 0; i <= n; i++) {
-        u32 t = (u32)clock() + 60;          /* ~1 s tra le mosse */
-        while ((u32)clock() < t) {
-            if (kbhit()) {
-                int c = cgetc();
-                if (c != ' ') { stopped = 1; break; }
-                c = cgetc();                /* pausa: un altro tasto per riprendere */
-                if (c != ' ') { stopped = 1; break; }
-            }
-        }
-        if (stopped) break;
-
-        if (comm_tx_byte(CMD_FAME_NEXT) != 0) { link_error(); return 0; }
-        b = comm_rx_byte(RX_TIMEOUT_CMD);
-        if (b == RSP_MOVED) {
-            int f = comm_rx_byte(RX_TIMEOUT_BYTE);
-            int mlo = comm_rx_byte(RX_TIMEOUT_BYTE);
-            int mhi = comm_rx_byte(RX_TIMEOUT_BYTE);
-            u16 m;
-            if (f < 0 || mlo < 0 || mhi < 0) { link_error(); return 0; }
-            m = (u16)(mlo | ((u16)mhi << 8));
-            san_of_move(m, pendSan);        /* board PRIMA della mossa */
-            ui_apply_move(m);
-            hist_push(m, (const char *)pendSan);
-            show_history();
-            checkFlag = (u8)(f & F_CHECK);
-            if (checkFlag) {
-                show_status();
-                sfx_check();
-            }
-        } else if (b == RSP_GAME_OVER) {
-            unsigned char reason, winner;
-            if (!read_over_tail(&reason, &winner)) return 0;
-            show_game_over(reason, winner);  /* reason 0 = risultato storico */
-            return (u8)(g_wantNew ? 1 : 0);
-        } else {
-            link_error(); return 0;
-        }
-    }
-    if (stopped) {
-        /* partita interrotta: rimetti il firmware in attesa dei comandi */
-        if (comm_tx_byte(CMD_QUIT) == 0) (void)wait_ack();
-        return 1;                           /* torna al menu principale */
-    }
-    return 1;
-}
-
-/* ================================================================== */
-/* finali: posizioni archiviate, l'umano gioca il lato che vince       */
-/* ================================================================== */
-
-/* Sottomenu finali a tutto schermo: 1..7 selezionano, '.' o RUN-STOP
- * indietro. Ritorna 0..END_COUNT-1 o 0xFF se l'utente ripensa. */
-static u8 ask_endgames(void)
-{
-    u8 i;
-    int c;
-
-    list_header("FINALI", "VINCI TU  .=INDIETRO");
-    for (i = 0; i < END_COUNT; i++)
-        list_item((u8)(3 + LIST_STEP * i), (char)('1' + i), endLabel[i]);
+    /* n lo + n hi: il conteggio vero lo tiene k */
+    (void)comm_rx_byte(RX_TIMEOUT_BYTE);
+    (void)comm_rx_byte(RX_TIMEOUT_BYTE);
+    k = 0;                          /* semimosse gia' applicate */
 
     for (;;) {
-        c = cgetc();
-        if (c == 3 || c == '.') return 0xFF;
-        if (c >= '1' && (u8)(c - '1') < END_COUNT) return (u8)(c - '1');
+        u8 ev = wait_replay_event();
+
+        if (ev == 0) {              /* Q: menu (rimetti il firmware in attesa) */
+            if (comm_tx_byte(CMD_QUIT) == 0) (void)wait_ack();
+            return 1;
+        }
+        if (ev == 2 && k == 0) continue;    /* indietro all'inizio: niente */
+
+        if (ev == 1) {
+            if (comm_tx_byte(CMD_FAME_NEXT) != 0) { link_error(); return 2; }
+            b = comm_rx_byte(RX_TIMEOUT_CMD);
+            if (b == RSP_MOVED) {
+                int f = comm_rx_byte(RX_TIMEOUT_BYTE);
+                int mlo = comm_rx_byte(RX_TIMEOUT_BYTE);
+                int mhi = comm_rx_byte(RX_TIMEOUT_BYTE);
+                u16 m;
+                if (f < 0 || mlo < 0 || mhi < 0) { link_error(); return 2; }
+                m = (u16)(mlo | ((u16)mhi << 8));
+                san_of_move(m, pendSan);        /* board PRIMA della mossa */
+                ui_apply_move(m);
+                hist_push(m, (const char *)pendSan);
+                show_history();
+                checkFlag = (u8)(f & F_CHECK);
+                drawNote = (u8)((f & F_DRAW50) ? 1 : (f & F_DRAWREP) ? 2 : 0);
+                show_check_note();
+                if (checkFlag) sfx_check();
+                k++;
+            } else if (b == RSP_GAME_OVER) {
+                unsigned char reason, winner;
+                if (!read_over_tail(&reason, &winner)) return 2;
+                show_game_over(reason, winner);  /* reason 0 = risultato storico */
+                return 1;                        /* Q premuto: menu */
+            } else {
+                link_error(); return 2;
+            }
+        } else {
+            /* indietro di una semimossa: ricarica la partita e riapplica
+             * k-1 mosse in silenzio, poi ridisegna SOLO le case toccate
+             * dalla semimossa ritratta (niente ridisegno completo) */
+            u16 i;
+            u16 mLast;
+            u8 redraw[6];
+            u8 rn = 0;
+            u8 lastFlags = 0;
+
+            mLast = hist[k - 1];
+            if (comm_tx_byte(CMD_FAME_LOAD) != 0 || comm_tx_byte(idx) != 0) {
+                link_error(); return 2;
+            }
+            (void)wait_ack();
+            b = comm_rx_byte(RX_TIMEOUT_BYTE); if (b < 0) { link_error(); return 2; }
+            b = comm_rx_byte(RX_TIMEOUT_BYTE); if (b < 0) { link_error(); return 2; }
+            histN = 0;
+            new_board_local();
+            h1 = h2 = 0xFF;
+            checkFlag = 0;
+            drawNote = 0;
+            for (i = 0; i + 1 < k; i++) {
+                int f, mlo, mhi;
+                u16 m;
+                if (comm_tx_byte(CMD_FAME_NEXT) != 0) { link_error(); return 2; }
+                b = comm_rx_byte(RX_TIMEOUT_CMD);
+                if (b != RSP_MOVED) { link_error(); return 2; }
+                f = comm_rx_byte(RX_TIMEOUT_BYTE);
+                mlo = comm_rx_byte(RX_TIMEOUT_BYTE);
+                mhi = comm_rx_byte(RX_TIMEOUT_BYTE);
+                if (f < 0 || mlo < 0 || mhi < 0) { link_error(); return 2; }
+                m = (u16)(mlo | ((u16)mhi << 8));
+                san_of_move(m, pendSan);
+                apply_move_local(m);
+                hist_push(m, (const char *)pendSan);
+                lastFlags = (u8)f;
+                h1 = M_FROM(m);
+                h2 = M_TO(m);
+            }
+            checkFlag = (u8)(lastFlags & F_CHECK);
+            drawNote = (u8)((lastFlags & F_DRAW50) ? 1 : (lastFlags & F_DRAWREP) ? 2 : 0);
+            /* case toccate dalla semimossa ritratta: la board locale e'
+             * ora nello stato precedente alla mossa, quindi la decodifica
+             * arrocco vede torre e re come prima che fosse giocata; h1/h2
+             * puntano gia' all'ultima mossa riapplicata */
+            {
+                u8 from = M_FROM(mLast), to = M_TO(mLast);
+                u8 p = lboard[from], t = PT(p), pc = PC(p);
+
+                redraw[rn++] = from;
+                redraw[rn++] = to;
+                if (t == KING && ((u8)(to - from) == 2 || (u8)(from - to) == 2)) {
+                    if (to > from) { redraw[rn++] = (u8)(to + 1); redraw[rn++] = (u8)(to - 1); }
+                    else           { redraw[rn++] = (u8)(to - 2); redraw[rn++] = (u8)(to + 1); }
+                } else if (t == KING && PT(lboard[to]) == ROOK && PC(lboard[to]) == pc) {
+                    u8 wing = (u8)((to & 7) > (from & 7));
+                    redraw[rn++] = to;                            /* casa torre */
+                    redraw[rn++] = (u8)((from & 0x70) | (wing ? 5 : 3));
+                    redraw[rn++] = (u8)((from & 0x70) | (wing ? 6 : 2));
+                } else if (t == PAWN && lboard[to] == EMPTY && (to & 7) != (from & 7)) {
+                    redraw[rn++] = (u8)(to + (pc == WHITE ? -16 : 16));      /* ep */
+                }
+            }
+            for (i = 0; i < rn; i++) draw_square(redraw[i]);
+            show_history();
+            show_check_note();
+            k--;
+        }
     }
 }
 
-/* Prepara il finale idx: board locale dai dati generati, END_LOAD
- * sull'ESP32 (che imposta humanColor = lato che vince) e, se tocca al
+/* ================================================================== */
+/* esercizi: posizioni archiviate, l'umano gioca il lato che risolve   */
+/* ================================================================== */
+
+/* Sottomenu esercizi: 5 pagine da 10 a tutto schermo, come le partite
+ * famose; il cursore si muove con su/giu e si conferma con fire;
+ * sinistra/destra (o SPAZIO) cambiano pagina, '.' o RUN-STOP indietro.
+ * Ritorna 0..EX_COUNT-1 o 0xFF se l'utente ripensa. */
+#define EX_PAGES ((EX_COUNT + EX_PER_PAGE - 1) / EX_PER_PAGE)
+
+static u8 exPage;                      /* pagina corrente (per ex_item_draw) */
+
+static void ex_item_draw(u8 i, u8 selected)
+{
+    u8 first = (u8)(exPage * EX_PER_PAGE);
+
+    if ((u8)(first + i) < EX_COUNT)
+        list_item((u8)(3 + LIST_STEP * i), selected, exLabel[first + i]);
+}
+
+static void ex_draw(u8 page)
+{
+    u8 i, first = (u8)(page * EX_PER_PAGE), cnt = EX_PER_PAGE;
+
+    if ((u8)(first + cnt) > EX_COUNT) cnt = (u8)(EX_COUNT - first);
+    list_header("ESERCIZI", "SU/GIU=VOCE  SIN/DES=PAGINA .=INDIETRO");
+    scr_put(37, 0, to_screen((char)('1' + page)), COL_HINT);
+    scr_put(38, 0, to_screen('/'), COL_HINT);
+    scr_put(39, 0, to_screen((char)('0' + EX_PAGES)), COL_HINT);
+    for (i = 0; i < cnt; i++)
+        ex_item_draw(i, 0);
+}
+
+static u8 ask_exercises(void)
+{
+    static const u8 ys[EX_PER_PAGE] = { 3, 5, 7, 9, 11, 13, 15, 17, 19, 21 };
+    u8 page = 0, sel = 0, n;
+
+    exPage = 0;
+    ex_draw(page);
+    for (;;) {
+        u8 first = (u8)(page * EX_PER_PAGE);
+
+        n = (u8)(EX_COUNT - first);
+        if (n > EX_PER_PAGE) n = EX_PER_PAGE;
+        if (sel >= n) sel = (u8)(n - 1);
+
+        switch (menu_nav(n, ys, &sel, ex_item_draw)) {
+            case MENU_SEL:
+                return (u8)(first + sel);
+            case MENU_RIGHT:
+                page = (u8)((page + 1) % EX_PAGES);
+                break;
+            case MENU_LEFT:
+                page = (u8)((page + EX_PAGES - 1) % EX_PAGES);
+                break;
+            default:                        /* MENU_BACK */
+                return 0xFF;
+        }
+        exPage = page;
+        sel = 0;
+        ex_draw(page);
+    }
+}
+
+/* Prepara l'esercizio idx: board locale dai dati generati, EX_LOAD
+ * sull'ESP32 (che imposta humanColor = lato che risolve) e, se tocca al
  * motore (difensore), GO. Ritorna come start_new_game:
  * 0 ok, 1 partita finita subito, 2 errore di link. */
-static unsigned char start_endgame(u8 idx)
+static unsigned char start_exercise(u8 idx)
 {
     histN = 0;
-    end_load_local(idx);
+    ex_load_local(idx);
     h1 = h2 = 0xFF;
     hasAiMove = 0;
     checkFlag = 0;
     drawNote = 0;
     joyFrom = 0xFF;
     joyCursor = 0xFF;
-    plBase = aiBase = 0;
-    segT0 = (u32)clock();
-    segWho = SEG_PLAYER;
+    timers_reset();
     flip = (humanColor == BLACK) ? 1 : 0;
     draw_board();
     show_history();
 
     drain_link();
-    if (comm_tx_byte(CMD_END_LOAD) != 0 || comm_tx_byte(idx) != 0) {
+    if (comm_tx_byte(CMD_EX_LOAD) != 0 || comm_tx_byte(idx) != 0) {
         link_error(); return 2;
     }
     (void)wait_ack();
@@ -1779,6 +2280,105 @@ static unsigned char start_endgame(u8 idx)
         return recv_engine_move();
     }
     return 0;
+}
+
+/* ================================================================== */
+/* scacchi 960: posizione iniziale casuale, arrocco completo FIDE      */
+/* ================================================================== */
+
+/* xorshift32 seedato dal jiffy clock */
+static u16 rnd960(void)
+{
+    static u32 s = 0;
+
+    if (!s) s = (u32)clock() | 1;
+    s ^= s << 13;
+    s ^= s >> 17;
+    s ^= s << 5;
+    return (u16)(s & 0x7FFF);
+}
+
+/* Algoritmo di Laszlo: alfieri su file di colore opposto, donna, due
+ * cavalli, poi sulle tre case restanti torre-re-torre: il re resta
+ * sempre fra le torri, nessun tentativo da rifare. */
+static void gen_960(void)
+{
+    u8 taken[8];
+    u8 i, n;
+
+    for (i = 0; i < 8; i++) { start960[i] = 0; taken[i] = 0; }
+    i = (u8)((rnd960() & 3) * 2);           /* alfiere su file pari */
+    taken[i] = 1; start960[i] = BISHOP;
+    do { i = (u8)(rnd960() & 7); } while (taken[i] || !(i & 1));
+    taken[i] = 1; start960[i] = BISHOP;     /* alfiere su file dispari */
+    do { i = (u8)(rnd960() & 7); } while (taken[i]);
+    taken[i] = 1; start960[i] = QUEEN;
+    for (n = 0; n < 2; n++) {
+        do { i = (u8)(rnd960() & 7); } while (taken[i]);
+        taken[i] = 1; start960[i] = KNIGHT;
+    }
+    n = 0;
+    for (i = 0; i < 8; i++)
+        if (!taken[i]) {
+            start960[i] = (u8)((n == 1) ? KING : ROOK);
+            n++;
+        }
+}
+
+/* Nuova partita 960: manda colore, livello e CMD_960_LOAD col layout in
+ * start960; se l'umano e' nero consuma l'apertura del computer.
+ * Ritorna come start_new_game: 0 ok, 1 partita finita subito, 2 errore. */
+static unsigned char start_960_game(void)
+{
+    u8 i;
+
+    histN = 0;
+    new_board_local();
+    h1 = h2 = 0xFF;
+    hasAiMove = 0;
+    checkFlag = 0;
+    drawNote = 0;
+    joyFrom = 0xFF;
+    joyCursor = 0xFF;
+    timers_reset();
+    draw_board();
+    show_history();
+
+    drain_link();
+    if (comm_tx_byte(CMD_SET_COLOR) != 0 || comm_tx_byte(humanColor) != 0 ||
+        comm_tx_byte(CMD_SET_LEVEL) != 0 || comm_tx_byte(level) != 0 ||
+        comm_tx_byte(CMD_960_LOAD) != 0) {
+        link_error(); return 2;
+    }
+    (void)wait_ack();
+    (void)wait_ack();
+    for (i = 0; i < 8; i++)
+        if (comm_tx_byte(start960[i]) != 0) { link_error(); return 2; }
+    (void)wait_ack();
+    show_history();
+    if (humanColor != BLACK) return 0;
+    return recv_engine_move();
+}
+
+/* Schermata dei crediti (voce CREDITS del menu): testo nel pannello e
+ * attesa di fire/'.'/RETURN per tornare. */
+static void show_credits(void)
+{
+    list_header("CREDITS", "FIRE=OK  .=INDIETRO");
+    list_item(3, 0, "MOTORE SCACCHI: ESP32");
+    list_item(5, 0, "UI E SUONO: C64");
+    list_item(7, 0, "PEZZI: DON'S GAMBIT");
+    list_item(9, 0, "SCACCHI 960: REGOLE FIDE");
+    for (;;) {
+        if (kbhit()) {
+            int c = cgetc();
+            if (c == 3 || c == '.' || c == 13 || c == 10 || c == ' ') return;
+            continue;
+        } else {
+            u8 e = joy_poll();
+            if (e & (JB_FIRE | JB_LEFT | JB_RIGHT)) return;
+        }
+    }
 }
 
 /* ================================================================== */
@@ -1795,12 +2395,16 @@ static u8 game_loop(void) {
         seg_open(SEG_PLAYER);
         m = get_human_move();
 
-        if (m == MOVE_NONE) {                 /* '.' o RUN-STOP: esci */
+        if (m == MOVE_NONE) {                 /* Q, '.' o RUN-STOP: menu */
             if (comm_tx_byte(CMD_QUIT) == 0) (void)wait_ack();
-            return 0;
+            return 2;
         }
         if (m == MOVE_UNDO) {                 /* 'u': annulla l'ultimo turno */
-            if (do_undo()) return 0;
+            if (do_undo()) return 2;
+            continue;
+        }
+        if (m == MOVE_SOL) {                  /* 'v': soluzione dell'esercizio */
+            show_solution();
             continue;
         }
 
@@ -1818,7 +2422,7 @@ static u8 game_loop(void) {
         ui_apply_move(m);          /* mossa del giocatore visibile subito */
         comm_rx_flush();
         if (send_move(m) != 0) {   /* l'ESP32 non ha confermato: resync */
-            if (!recover_link()) return 0;
+            if (!recover_link()) return 2;
             continue;
         }
 
@@ -1831,7 +2435,7 @@ static u8 game_loop(void) {
         if (rsp == RSP_MOVED) {
             int f = comm_rx_byte(RX_TIMEOUT_BYTE);
             if (f < 0) {
-                if (!recover_link()) return 0;
+                if (!recover_link()) return 2;
                 continue;
             }
             if (f & F_CHECK) {                /* la tua mossa ha dato scacco */
@@ -1860,24 +2464,24 @@ static u8 game_loop(void) {
         if (rsp == RSP_GAME_OVER) {           /* l'umano ha chiuso la partita */
             hist_push(m, (const char *)pendSan);
             show_history();
-            if (!read_over_tail(&reason, &winner)) return 0;
+            if (!read_over_tail(&reason, &winner)) return 2;
             show_game_over(reason, winner);
-            return (u8)(g_wantNew ? 1 : 0);
+            return 1;                         /* Q premuto: menu */
         }
         if (rsp == RSP_BEST_MOVE) {           /* partita che prosegue */
             hist_push(m, (const char *)pendSan);
             rc = recv_best_payload();
             if (rc == 2) {
-                if (!recover_link()) return 0;
+                if (!recover_link()) return 2;
                 continue;
             }
-            if (rc == 1) {          /* show_game_over ha chiesto nuova/esci */
-                return (u8)(g_wantNew ? 1 : 0);
+            if (rc == 1) {          /* game over: Q premuto al risultato */
+                return 1;
             }
             continue;
         }
         /* risposta ignota o assente: protocollo sfasato, non prosegue a vuoto */
-        if (!recover_link()) return 0;
+        if (!recover_link()) return 2;
     }
 }
 
@@ -1885,42 +2489,56 @@ static u8 game_loop(void) {
 /* menu                                                                */
 /* ================================================================== */
 
-static u8 ask_level(void)
+static void lv_draw(u8 i, u8 selected)
 {
     static const char * const lv[4] = { "FACILE", "MEDIO", "DIFFICILE", "ESPERTO" };
-    u8 i;
-    int c;
+
+    menu_item((u8)(4 + i), selected, lv[i],
+              selected ? COLOR_YELLOW : COLOR_WHITE);
+}
+
+static u8 ask_level(void)
+{
+    static const u8 ys[4] = { 4, 5, 6, 7 };
+    u8 sel = level, i;
 
     menu_clear();
     scr_puts(0, 2, "LIVELLO", COL_TITLE);
     for (i = 0; i < 4; i++)
-        menu_item((u8)(4 + i), (char)('1' + i), lv[i], COLOR_WHITE);
-    do { c = cgetc(); } while (c < '1' || c > '4');
-    menu_item((u8)(4 + c - '1'), (char)c, lv[c - '1'], COLOR_YELLOW);  /* scelta */
-    return (u8)(c - '1');
+        lv_draw(i, 0);
+    while (menu_nav(4, ys, &sel, lv_draw) != MENU_SEL) {}
+    return sel;
+}
+
+static void cl_draw(u8 i, u8 selected)
+{
+    static const char * const cl[2] = { "BIANCO", "NERO" };
+
+    menu_item((u8)(12 + i), selected, cl[i],
+              selected ? COLOR_YELLOW : COLOR_WHITE);
 }
 
 static u8 ask_color(void)
 {
-    static const char * const cl[2] = { "BIANCO", "NERO" };
-    u8 i;
-    int c;
+    static const u8 ys[2] = { 12, 13 };
+    u8 sel = humanColor, i;
 
     scr_puts(0, 10, "COLORE", COL_TITLE);
     for (i = 0; i < 2; i++)
-        menu_item((u8)(12 + i), (char)('1' + i), cl[i], COLOR_WHITE);
-    do { c = cgetc(); } while (c < '1' || c > '2');
-    menu_item((u8)(12 + c - '1'), (char)c, cl[c - '1'], COLOR_YELLOW);
-    return (u8)(c - '1');
+        cl_draw(i, 0);
+    while (menu_nav(2, ys, &sel, cl_draw) != MENU_SEL) {}
+    return sel;
 }
 
-/* menu principale nel pannello (max 13 colonne) */
-static void draw_main_menu(void)
+/* menu principale nel pannello (max 13 colonne): 5 voci */
+static void main_draw(u8 i, u8 selected)
 {
-    menu_item(3, '1', "PARTITE", COLOR_WHITE);
-    scr_puts(2, 4, "FAMOSE", COLOR_WHITE);
-    menu_item(6, '2', "GIOCA",   COLOR_WHITE);
-    menu_item(8, '3', "FINALI",  COLOR_WHITE);
+    static const char * const items[5] = {
+        "FAMOSE", "GIOCA", "SCACCHI 960", "ESERCIZI", "CREDITS"
+    };
+
+    menu_item((u8)(3 + 2 * i), selected, items[i],
+              selected ? COLOR_YELLOW : COLOR_WHITE);
 }
 
 /* scacchiera vuota + menu: stessa schermata al primo giro (prima del flip
@@ -1930,21 +2548,24 @@ static void show_menu_screen(void)
     emptyBoard = 1;
     draw_board();
     emptyBoard = 0;
-    draw_main_menu();
+    {
+        u8 i;
+        for (i = 0; i < 5; i++) main_draw(i, 0);
+    }
 }
 
 /* ================================================================== */
 
 int main(void)
 {
-    u8 rc, first;
-    int c;
+    static const u8 mainYs[5] = { 3, 5, 7, 9, 11 };
+    u8 rc, first, menuSel;
 
     POKE(0xD020, COLOR_BLACK);               /* bordo */
     POKE(0xD021, COLOR_BLACK);               /* sfondo */
 
     comm_install();                          /* handler NMI al piu' presto */
-    install_charset();                       /* charset a $8800: finche' il VIC
+    install_charset();                       /* charset a $B000: finche' il VIC
                                                 resta in banca 0 non si vede */
     new_board_local();
     humanColor = WHITE;
@@ -1953,64 +2574,84 @@ int main(void)
     joyCursor = 0xFF;
     joyFrom = 0xFF;
     hasAiMove = 0;
-    segWho = SEG_PLAYER;
-    segT0 = (u32)clock();
+    timers_reset();
 
-    /* il menu si prepara in RAM ($8400) mentre a video c'e' ancora lo
+    /* il menu si prepara in RAM ($B800) mentre a video c'e' ancora lo
      * schermo del BASIC: al flip appare gia' completo (scacchiera vuota
      * E menu), senza la flash di scacchiera malformata (che prima si
      * vedeva finche' charset e screen non erano pronti dopo la
      * commutazione di $D018) */
     show_menu_screen();
     POKE(0xDD00, (u8)((PEEK(0xDD00) & 0xFC) | 0x01));  /* banca VIC 2 */
-    POKE(0xD018, 0x13);                      /* schermo $8400, charset $8800 */
+    POKE(0xD018, 0xEC);                      /* schermo $B800, charset $B000 */
 
     first = 1;
+    menuSel = 0;                     /* il cursore resta dove l'hai lasciato */
     for (;;) {
         u8 choice;
 
         if (!first) show_menu_screen();
         first = 0;
 
-        do { c = cgetc(); } while (c < '1' || c > '3');
-        choice = (u8)(c - '1');
+        while (menu_nav(5, mainYs, &menuSel, main_draw) != MENU_SEL) {}
+        choice = menuSel;
+
+        if (choice != 2) start960[0] = 0;      /* 960 solo con la voce dedicata */
 
         if (choice == 0) {                     /* partite famose */
             u8 idx = ask_fame();
-            endActive = 0xFF;
+            exActive = 0xFF;
             if (idx != 0xFF) {
-                rc = replay_loop(idx);
-                if (rc == 0) return 0;    /* Q o errore di link */
+                (void)replay_loop(idx);   /* errore di link: rc 2 = menu */
             }
-            continue;                     /* fine partita/stop/ripensa: menu */
+            continue;                     /* fine partita/Q/ripensa: menu */
         }
 
-        if (choice == 2) {                     /* finali */
-            u8 idx = ask_endgames();
-            if (idx != 0xFF) {
-                humanColor = endWinner[idx];  /* l'umano gioca il lato che vince */
-                endActive = idx;
-                flip = (humanColor == BLACK) ? 1 : 0;
-                rc = start_endgame(idx);
-                if (rc == 2) return 1;
-                if (rc == 1) {          /* finita subito: scelta nuova/esci
-                                           gia' chiesta */
-                    if (!g_wantNew) return 0;
-                    endActive = 0xFF;
-                    continue;
-                }
-                /* 0 = Q/link morto: esci; 1 = game over + N: menu */
-                if (game_loop() == 0) return 0;
-                endActive = 0xFF;
+        if (choice == 2) {                     /* scacchi 960 */
+            level = ask_level();
+            humanColor = ask_color();
+            exActive = 0xFF;
+            gen_960();
+            flip = (humanColor == BLACK) ? 1 : 0;
+            rc = start_960_game();
+            if (rc == 2) { exActive = 0xFF; continue; }  /* link morto: menu */
+            if (rc == 1) {          /* finita subito: Q gia' premuto */
+                exActive = 0xFF;
                 continue;
             }
+            (void)game_loop();    /* game over, Q o link morto: menu */
+            exActive = 0xFF;
+            continue;
+        }
+
+        if (choice == 3) {                     /* esercizi */
+            u8 idx = ask_exercises();
+            if (idx != 0xFF) {
+                humanColor = exWinner[idx];  /* l'umano gioca il lato che vince */
+                exActive = idx;
+                flip = (humanColor == BLACK) ? 1 : 0;
+                rc = start_exercise(idx);
+                if (rc == 2) { exActive = 0xFF; continue; }  /* link morto: menu */
+                if (rc == 1) {          /* finita subito: Q gia' premuto */
+                    exActive = 0xFF;
+                    continue;
+                }
+                (void)game_loop();    /* game over, Q o link morto: menu */
+                exActive = 0xFF;
+                continue;
+            }
+            continue;
+        }
+
+        if (choice == 4) {                     /* credits */
+            show_credits();
             continue;
         }
 
         /* gioco normale: livello e colore, poi partita */
         level = ask_level();
         humanColor = ask_color();
-        endActive = 0xFF;
+        exActive = 0xFF;
 
         flip = (humanColor == BLACK) ? 1 : 0;
 
@@ -2020,19 +2661,18 @@ int main(void)
         if (comm_tx_byte(CMD_SET_COLOR) != 0 || comm_tx_byte(humanColor) != 0 ||
             comm_tx_byte(CMD_SET_LEVEL) != 0 || comm_tx_byte(level) != 0) {
             link_error();
-            return 1;
+            continue;
         }
         (void)wait_ack();
         (void)wait_ack();
 
         rc = start_new_game();
-        if (rc == 2) return 1;
-        if (rc == 1) {          /* partita finita subito (es. apertura): la
-                                   scelta nuova/esci e' gia' stata chiesta */
-            if (!g_wantNew) return 0;
-            continue;               /* N: si ripassa dal menu */
+        if (rc == 2) { exActive = 0xFF; continue; }  /* link morto: menu */
+        if (rc == 1) {          /* partita finita subito (es. apertura):
+                                   Q gia' premuto sul risultato */
+            continue;               /* si ripassa dal menu */
         }
-        /* 0 = Q/link morto: esci; 1 = game over + N: si riparte dal menu */
-        if (game_loop() == 0) return 0;
+        (void)game_loop();          /* game over, Q o link morto: menu */
     }
+    return 0;        /* mai raggiunto: silenzia l'avviso cc65 su main */
 }

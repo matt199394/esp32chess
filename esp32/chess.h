@@ -110,6 +110,10 @@ extern u8  thinkDepth;    /* ultima profondita' completata da think() */
 
 void init_engine(void);      /* da chiamare una volta: tabelle zobrist/PST */
 void new_game(void);
+void setup_castling(u8 wq, u8 wk, u8 bq, u8 bk); /* case di partenza di re e
+                                                  * torri: abilita l'arrocco
+                                                  * (960: file non standard) */
+u16  castle_normalize(u16 m);  /* re +/-2 -> re-prende-torre (input UI) */
 void reset_history(void);
 void compute_key(void);
 void refresh_eval(void);

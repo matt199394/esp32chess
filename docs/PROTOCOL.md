@@ -43,6 +43,79 @@ gli NMI generati dal CIA2 (tasto RESTORE) vengono riconosciuti dal bit 4 di
 `$dd0d` e scartati. `comm_rx_byte` ha un timeout: alla scadenza svuota il
 buffer e ritorna `-1` invece di bloccare il C64.
 
+## Modalita' loader (boot da cartuccia 8K)
+
+La cartuccia porta una EEPROM 8K su /ROML (`$8000-$9FFF`) con lo stub loader
+(`c64/cartstub.s`, immagine generata da `make cart` in `c64/`); `/GAME` resta
+alto, `/EXROM` e' pilotato dall'ESP32 (CLED: HIGH = EPROM mappata, LOW =
+rilasciata). Al reset il C64 boota nello stub (firma `CBM80` a `$8004`), che
+si fa servire la UI dall'ESP32 e poi salta al gioco in RAM. Via cartuccia il
+KERNAL salta `$FCE2` alla firma `CBM80` **senza** fare IOINIT/RAMTAS/RESTOR/CINT:
+lo stub li rifà lui (`jsr $fda3/$fd50/$fd15/$ff5b`, come il bootstrap di
+riferimento di `c64esp32cart`), quindi `$01 = $37`, `$0318` = `rti`. Il flusso,
+prima
+di qualunque comando normale:
+
+| Passo | Direzione | Byte | Significato |
+|---|---|---|---|
+| 1 | C64 → ESP32 | `$AA` `LOADER_REQ` | richiesta download (retry ogni ~4 s) |
+| 2 | ESP32 → C64 | `$A5` `LOADER_ACK` | ok, arrivo |
+| 3 | ESP32 → C64 | 6 byte | header: dst lo/hi, entry lo/hi, n lo/hi |
+| 4 | ESP32 → C64 | n byte | payload di `chessui.prg` (senza load address) |
+| 5 | C64 → ESP32 | `$AB` `LOADER_DONE` | payload ricevuto |
+| 6 | ESP32 | — | rilascia /EXROM (la RAM `$8000-$9FFF` torna visibile) |
+| 7 | ESP32 → C64 | `$DA` `LOADER_GO` (ripetuto) | salta all'entry |
+| 8 | C64 → ESP32 | `$AC` `LOADER_GOACK` | conferma, jump all'entry point |
+
+Regole del canale loader:
+
+- Ogni trasferimento ESP32 → C64 ha **bit 7 = 1**: e' solo il flag "pronto"
+  del polling D7 dello stub (`lda $df00 / bmi`), non può portare dati. Per
+  questo header e payload viaggiano come **due nibble per byte** (ognuno
+  mascherato con `and #$0F`); `LOADER_ACK` e `LOADER_GO` restano byte interi
+  (hanno già bit 7 = 1). Prima e dopo il payload l'ESP32 mette `$00` sul bus
+  (bit 7 basso) perche' il polling dello stub non scatti sul byte vecchio.
+- Ogni byte consumato viene ackato con una scrittura su `$DE00`: canale
+  **lockstep**, un ack per byte, nessuna perdita possibile; niente NMI in
+  questa fase.
+- Lo stub lavora con `$01 = $37` (LORAM=HIRAM=1: cart ROM a `$8000` e
+  KERNAL a `$E000`, BASIC a `$A000`; la fase stub non scrive mai in
+  `$A000-$BFFF`, quindi non serve la RAM lì) e `sei` dopo l'init KERNAL: le
+  scritture sotto la finestra ROM finiscono comunque nella RAM. Prima del
+  jump fa `cli` (il crt0 cc65 non lo fa) e punta `$0318` a un `rti`; il
+  crt0 di chessui poi ricava `$01 = $36` da solo (BASIC fuori, RAM
+  `$A000-$BFFF` visibile per schermo e stack).
+- **La coda dello stub gira in RAM a `$C000`**: dal DONE in poi l'ESP32
+  toglie l'EPROM dalla mappa (`$8000-$9FFF` torna RAM), quindi DONE, attesa
+  GO, GOACK e jump vengono eseguiti da `$C000` (sempre RAM con qualunque
+  `$01`),
+  copiati lì prima del DONE. Eseguirli da EPROM sarebbe un crash: e' lo
+  stesso motivo per cui il bootstrap di riferimento copia il loader a
+  `$C000` prima del comando 112. Anche il vettore NMI `$0318` viene
+  ripuntato a un `rti` in RAM prima del DONE.
+- La scritta "CARICAMENTO DA ESP32" viene scritta **direttamente nella RAM
+  schermo** (`$0428`, riga 1) convertendo ASCII `->` screen code con `and #$3F`:
+  via `$FFD2`/CHROUT la stringa ASCII esce con glifi grafici (CHROUT si aspetta
+  PETSCII, A-Z = `$C1-$DA`; le cifre `$30-$39` coincidono in entrambe le
+  tabelle, per questo in prova si leggeva solo il "32" finale).
+- Lo stub NON sistema registri VIC a mano: CINT copia la tabella `$ECB9` su
+  `$D000-$D02E` (`$D016=$08`, `$D018=$14`, bordo `$0E`/sfondo `$06`) e IOINIT
+  riporta la banca VIC a 0 (`$DD00=$07`, `$DD02=$3F`): lo stato VIC/CIA di
+  una sessione precedente che sopravvive al reset non conta.
+- `linkSetup()` tiene /RESET del C64 basso dal primo istante e lo rilascia
+  solo con EPROM mappata e bus pronto: il C64 boota una volta sola, direttamente
+  nello stub. (Prima lasciava un primo avvio libero durante il boot
+  dell'ESP32.) Un pull-down hardware sull'ingresso del 74LS14 copre anche la
+  finestra del bootloader ESP32, che il firmware non puo' raggiungere.
+- Se il GOACK non arriva in ~1 s l'ESP32 rimappa l'EPROM: un reset del C64
+  riparte dallo stub e ritenta il boot da cartuccia.
+- Dopo il boot da cartuccia non chiamare mai CLR (`$a659`) né il relink BASIC
+  (`$a533`): `TXTTAB`/`VARTAB` contengono spazzatura e il Basic si blocca
+  (cartella di riferimento `c64esp32cart`, `boot_loader.inc`).
+- Con /GAME a massa nulla di questo funziona: EXROM alto = Ultimax (niente
+  KERNAL), EXROM basso = la finestra ROMH copre `$A000-$BFFF` (charset,
+  schermo e stack della UI) per qualunque `$01`.
+
 ## Messaggi
 
 Tutti i comandi sono **1 byte + eventuali parametri**; tutte le risposte sono
@@ -63,6 +136,8 @@ Tutti i comandi sono **1 byte + eventuali parametri**; tutte le risposte sono
 | `FAME_LOAD` | `0x46` 'F' | 1 byte: indice partita famosa (0..29) | prepara il replay: `ACK` + n lo + n hi (n = semimosse della partita) |
 | `FAME_NEXT` | `0x50` 'P' | — | applica la prossima semimossa della partita famosa: `MOVED` + flags + mossa lo + mossa hi, oppure `GAME_OVER` a lista esaurita |
 | `END_LOAD`  | `0x53` 'S' | 1 byte: indice finale (0..6) | carica la posizione del finale: `ACK`. L'umano gioca il lato che vince (impostato dall'ESP32); se dopo il carico tocca al motore (difensore) la UI manda `GO` |
+| `EX_LOAD`   | `0x58` 'X' | 1 byte: indice esercizio (0..49) | carica la posizione dell'esercizio: `ACK`. L'umano gioca il lato che risolve (impostato dall'ESP32); se dopo il carico tocca al motore (difensore) la UI manda `GO`. L'indice finisce in `endActive`: `UNDO` e resync ricaricano da qui. `END_LOAD` resta valido (compatibilit\u00e0) |
+| `960_LOAD`  | `0x39` '9' | 8 byte: tipo pezzo (2..6) della traversa bianca a1..h1 | carica una posizione Chess960 (la nera è la specchiata a8..h8): `ACK` se il layout è valido (un re strettamente fra le due torri, una donna, due torri, due cavalli, due alfieri su colori opposti), altrimenti `ILLEGAL` (gli 8 byte vengono comunque consumati). Se dopo il carico tocca al motore (umano nero) l'ESP32 apre con `BEST_MOVE` |
 
 ### ESP32 → C64
 
@@ -87,6 +162,25 @@ bit 14..15 promozione: 0=N, 1=B, 2=R, 3=Q
 - La promozione a cavallo ha indice 0: usare `is_promo()` (pedone che arriva
   sull'ultima traversa), **mai** `M_PROMO(m) != 0`.
 - Sull'ESP32 il byte lo è `m & 0xFF`, il byte hi è `(m >> 8) & 0xFF`.
+
+### Arrocco Chess960 (regole FIDE 960, arrocco completo)
+
+- La codifica della mossa è **re -> casa della propria torre** (cattura del
+  proprio pezzo, mai ambigua: un re non può catturare una torre avversaria
+  con questa forma). È quella che produce naturalmente la UI joystick
+  (selezioni il re, poi la torre).
+- Resta accettata la codifica standard **re ±2** (e1g1/e1c1): serve per il
+  replay delle partite famose (le mosse archiviate usano quella forma);
+  `castle_normalize()` sul lato ESP32 converte comunque la forma ±2 in
+  re-prende-torre prima di cercarla tra le legali.
+- Legalità (`castle_ok`): diritti dell'ala, percorso del re libero (salvo la
+  casa della torre), percorso della torre libero (salvo la casa del re), re
+  non sotto scacco né attraversamento/arrivo battuti, calcolati con re E
+  torre rimossi dalla board (la torre può attraversare case battute).
+- Il re finisce su g/c, la torre su f/d, come nello standard.
+- `UNDO` durante una partita 960 ricarica la posizione iniziale 960 (non la
+  standard); il layout resta su entrambi i lati finché `NEW_GAME`, `QUIT`
+  o `FAME_LOAD` non lo azzerano.
 
 ### Flags di `BEST_MOVE` e `MOVED`
 
@@ -114,11 +208,17 @@ generate e validate da `tools/pgn2moves.c`, una per volta:
 
 1. il C64 manda `FAME_LOAD` + indice: l'ESP32 riparte dalla posizione
    iniziale e risponde `ACK` + n lo + n hi;
-2. il C64 manda `FAME_NEXT` per ogni semimossa (con la sua cadenza di
-   display): l'ESP32 la applica e risponde `MOVED` + flags + mossa lo/hi,
-   così il C64 disegna solo le case toccate e calcola la SAN locale;
-3. dopo l'ultima semimossa un ulteriore `FAME_NEXT` chiude con
-   `GAME_OVER` reason 0 e il risultato storico.
+2. il C64 manda `FAME_NEXT` solo su richiesta dell'utente: joystick destra
+   (o CRSR) = una semimossa avanti, sinistra = una indietro (l'ESP32
+   ricarica la partita con `FAME_LOAD` e riapplica le semimosse precedenti
+   in silenzio); l'ESP32 risponde `MOVED` + flags + mossa lo/hi, così il
+   C64 disegna solo le case toccate e calcola la SAN locale. Nel rewind il
+   C64 ridisegna solo le case toccate dalla semimossa ritratta. Il nome
+   della partita è mostrato sotto il titolo su due righe (13 caratteri per
+   riga, spezzato su `-`/spazio quando possibile);
+3. dopo l'ultima semimossa un ulteriore "avanti" chiude con
+   `GAME_OVER` reason 0 e il risultato storico. La UI esce dal replay verso
+   il menu con `QUIT`.
 
 ## Finali
 
@@ -135,6 +235,26 @@ e `c64/endgames.h`, generate e validate da `tools/endgames2h.c` da
 `UNDO` in un finale riparte dalla posizione del finale (non da quella di
 partenza): l'indice del finale attivo vive su entrambi i lati e viene
 azzerato da `NEW_GAME`, `QUIT` e `FAME_LOAD`.
+
+## Esercizi
+
+I 50 esercizi (mati in 1/2 e tecniche su finali) sono in flash su entrambi
+i lati (`esp32/exercises.h` e `c64/exercises.h`, generati e validati da
+`tools/exercises2h.c` da `tools/exercises.txt`):
+
+1. il C64 manda `EX_LOAD` + indice: l'ESP32 carica la posizione (board,
+   lato di tratto, chiave zobrist, storico azzerato, nessun arrocco/en
+   passant) e risponde `ACK`;
+2. se il difensore (motore) \u00e8 al tratto, il C64 manda `GO` e consuma la
+   `BEST_MOVE`;
+3. da qui la partita segue il flusso normale (`MOVE`/`UNDO`/resync).
+
+Sul C64 l'obiettivo dell'esercizio \u00e8 mostrato sul `MSG_ROW` durante
+l'inserimento della mossa; con `v` la soluzione viene mostrata sul
+`PROMPT_ROW`/`MSG_ROW` (solo per i mati: negli esercizi tecnici non esiste
+una linea fissa). `UNDO` riparte dalla posizione dell'esercizio: l'indice
+attivo vive su entrambi i lati e viene azzerato da `NEW_GAME`, `QUIT` e
+`FAME_LOAD`.
 
 ## Flusso di una partita
 

@@ -39,6 +39,7 @@ typedef struct {
     u8  halfmove;
     u8  rookFrom;
     u8  rookTo;
+    u8  kingTo;        /* arrocco: casa finale del re (960) */
     u16 key;
 } Undo;
 
@@ -79,16 +80,15 @@ static const u8 pinKindOfDir[8] = { 3, 1, 4, 2, 2, 4, 1, 3 };
 /* 1 = direzione ortogonale (torre/donna), 0 = diagonale (alfiere/donna) */
 static const u8 orthoDir[8] = { 0, 1, 0, 1, 1, 0, 1, 0 };
 
-static const u8 castleMask[128] = {
-    13, 15, 15, 15, 12, 15, 15, 14,  15, 15, 15, 15, 15, 15, 15, 15,
-    15, 15, 15, 15, 15, 15, 15, 15,  15, 15, 15, 15, 15, 15, 15, 15,
-    15, 15, 15, 15, 15, 15, 15, 15,  15, 15, 15, 15, 15, 15, 15, 15,
-    15, 15, 15, 15, 15, 15, 15, 15,  15, 15, 15, 15, 15, 15, 15, 15,
-    15, 15, 15, 15, 15, 15, 15, 15,  15, 15, 15, 15, 15, 15, 15, 15,
-    15, 15, 15, 15, 15, 15, 15, 15,  15, 15, 15, 15, 15, 15, 15, 15,
-    15, 15, 15, 15, 15, 15, 15, 15,  15, 15, 15, 15, 15, 15, 15, 15,
-     7, 15, 15, 15,  3, 15, 15, 11,  15, 15, 15, 15, 15, 15, 15, 15
-};
+/* maschera dei diritti costruita a runtime (setup_castling): per il 960
+ * re e torri di partenza non stanno sulle case standard */
+static u8 castleMask[128];
+
+/* case di partenza di torri e re: [colore][0=donna, 1=re]; servono per
+ * generare l'arrocco 960 (la mossa e' re -> casa della torre) */
+static u8 rookHome[2][2];
+static u8 kingHome[2];
+
 /* tabelle posizionali: riga 0 = traversa 8 (prospettiva bianco) */
 static const s8 pstPawn[64] = {
       0,  0,  0,  0,  0,  0,  0,  0,
@@ -243,7 +243,7 @@ void new_game(void)
     }
 
     side = WHITE;
-    castle = C_WK | C_WQ | C_BK | C_BQ;
+    setup_castling(0, 7, 112, 119);
     epSq = -1;
     halfmove = 0;
     kingSq[WHITE] = 4;
@@ -373,23 +373,115 @@ static void add_promos(u16 *list, u8 from, u8 to)
 }
 #endif
 
+/* Imposta re e torri di partenza (case 0x88) e abilita l'arrocco: la
+ * maschera dei diritti viene costruita su quelle case, cosi' il 960 usa
+ * lo stesso percorso della partita standard. Da chiamare con la board
+ * gia' riempita (serve per trovare i re). */
+void setup_castling(u8 wq, u8 wk, u8 bq, u8 bk)
+{
+    u8 s;
+
+    rookHome[0][0] = wq; rookHome[0][1] = wk;
+    rookHome[1][0] = bq; rookHome[1][1] = bk;
+    for (s = 0; s < 128; s++) castleMask[s] = 15;
+    for (s = 0; s < 128; s++) {
+        if (s & 0x88) continue;
+        if (PT(board[s]) == KING) {
+            u8 c = PC(board[s]);
+            kingHome[c] = s;
+            castleMask[s] = (u8)(castleMask[s] &
+                (c == WHITE ? (u8)~(C_WK | C_WQ) : (u8)~(C_BK | C_BQ)));
+        }
+    }
+    castleMask[wq] = (u8)(castleMask[wq] & (u8)~C_WQ);
+    castleMask[wk] = (u8)(castleMask[wk] & (u8)~C_WK);
+    castleMask[bq] = (u8)(castleMask[bq] & (u8)~C_BQ);
+    castleMask[bk] = (u8)(castleMask[bk] & (u8)~C_BK);
+    castle = C_WK | C_WQ | C_BK | C_BQ;
+}
+
+/* arrocco (960): la mossa e' re -> casa della propria torre; in alternativa
+ * accetta la codifica standard re +/-2 (mosse archiviate delle famose).
+ * Controlla diritti, percorsi liberi (re e torre si scavalcano a vicenda)
+ * e case battute: il re non deve essere sotto scacco ne' attraversare o
+ * arrivare su una casa battuta (la torre puo', e puo' anche scoprirla). */
+static u8 castle_ok(u16 m)
+{
+    VLOCAL u8 from, to, c, wing, kingTo, rookTo, f, f1, st, sq, ok;
+
+    from = M_FROM(m); to = M_TO(m);
+    c = side;
+    if (PT(board[from]) != KING || PC(board[from]) != c) return 0;
+    if ((from & 0x70) != (to & 0x70)) return 0;
+
+    if (board[to] == MAKE_PIECE(ROOK, c)) {
+        wing = (u8)((to & 7) > (from & 7));
+    } else if (to == (u8)(from + 2) || (from >= 2 && to == (u8)(from - 2))) {
+        wing = (u8)(to > from);
+        to = (u8)((from & 0x70) | (wing ? 7 : 0));
+        if (board[to] != MAKE_PIECE(ROOK, c)) return 0;
+    } else {
+        return 0;
+    }
+
+    if (!(castle & ((c == WHITE) ? (wing ? C_WK : C_WQ)
+                                 : (wing ? C_BK : C_BQ)))) return 0;
+
+    kingTo = (u8)((from & 0x70) | (wing ? 6 : 2));
+    rookTo = (u8)((from & 0x70) | (wing ? 5 : 3));
+
+    /* percorso del re: tutte libere salvo la casa della torre */
+    if ((from & 7) != (kingTo & 7)) {
+        f = from & 7; f1 = kingTo & 7;
+        st = (u8)(f < f1 ? 1 : 7);          /* 7 = -1 nel giro del file (mod 8) */
+        for (f = (u8)(f + st); ; f = (u8)((f + st) & 7)) {
+            sq = (u8)((from & 0x70) | f);
+            if (sq != to && board[sq] != EMPTY) return 0;
+            if (f == f1) break;
+        }
+    }
+    /* percorso della torre: tutte libere salvo la casa del re */
+    if ((to & 7) != (rookTo & 7)) {
+        f = to & 7; f1 = rookTo & 7;
+        st = (u8)(f < f1 ? 1 : 7);
+        for (f = (u8)(f + st); ; f = (u8)((f + st) & 7)) {
+            sq = (u8)((from & 0x70) | f);
+            if (sq != from && board[sq] != EMPTY) return 0;
+            if (f == f1) break;
+        }
+    }
+
+    /* case battute: re e torre tolti (il re scopre linee, la torre lascia
+     * il varco); si controlla re al tratto, attraversamento e arrivo */
+    board[from] = EMPTY;
+    board[to] = EMPTY;
+    ok = (u8)(!attacked(from, (u8)(c ^ 1)) &&
+              !attacked(kingTo, (u8)(c ^ 1)));
+    if (ok && (from & 7) != (kingTo & 7)) {
+        f = from & 7; f1 = kingTo & 7;
+        st = (u8)(f < f1 ? 1 : 7);
+        for (f = (u8)(f + st); ok && f != f1; f = (u8)((f + st) & 7)) {
+            sq = (u8)((from & 0x70) | f);
+            if (attacked(sq, (u8)(c ^ 1))) ok = 0;
+        }
+    }
+    board[from] = MAKE_PIECE(KING, c);
+    board[to] = MAKE_PIECE(ROOK, c);
+    return ok;
+}
+
 /* arrocco: generato a parte (serve attacked()), usato anche dal path asm */
 static void add_castling(u16 *list)
 {
-    if (side == WHITE && kingSq[WHITE] == 4) {
-        if ((castle & C_WK) && !board[5] && !board[6] &&
-            !attacked(4, BLACK) && !attacked(5, BLACK))
-            ADD_MOVE(MK_MOVE(4, 6, 0));
-        if ((castle & C_WQ) && !board[1] && !board[2] && !board[3] &&
-            !attacked(4, BLACK) && !attacked(3, BLACK))
-            ADD_MOVE(MK_MOVE(4, 2, 0));
-    } else if (side == BLACK && kingSq[BLACK] == 116) {
-        if ((castle & C_BK) && !board[117] && !board[118] &&
-            !attacked(116, WHITE) && !attacked(117, WHITE))
-            ADD_MOVE(MK_MOVE(116, 118, 0));
-        if ((castle & C_BQ) && !board[113] && !board[114] && !board[115] &&
-            !attacked(116, WHITE) && !attacked(115, WHITE))
-            ADD_MOVE(MK_MOVE(116, 114, 0));
+    u8 w, fl;
+
+    if (kingSq[side] != kingHome[side]) return;
+    for (w = 0; w < 2; w++) {
+        fl = (u8)((side == WHITE) ? (w ? C_WK : C_WQ) : (w ? C_BK : C_BQ));
+        if ((castle & fl) &&
+            board[rookHome[side][w]] == MAKE_PIECE(ROOK, side) &&
+            castle_ok(MK_MOVE(kingSq[side], rookHome[side][w], 0)))
+            ADD_MOVE(MK_MOVE(kingSq[side], rookHome[side][w], 0));
     }
 }
 
@@ -577,7 +669,7 @@ static void key_piece(u8 sq, u8 pc)
 static void make_move(u16 m)
 {
     VLOCAL Undo *u;
-    VLOCAL u8 from, to, pr, pc, cap, t, c, capSq, np, r;
+    VLOCAL u8 from, to, pr, pc, cap, t, c, capSq, np, r, kingTo;
 
     u = &undos[histPly];
     from = M_FROM(m); to = M_TO(m); pr = M_PROMO(m);
@@ -590,6 +682,7 @@ static void make_move(u16 m)
     u->moved    = pc;
     u->rookFrom = 0xFF;
     u->rookTo   = 0xFF;
+    u->kingTo   = to;
     u->key      = posKey;
     u->eval     = evalWhite;
     u->npm      = npm;
@@ -598,6 +691,29 @@ static void make_move(u16 m)
     c = PC(pc);
     cap = board[to];
     capSq = to;
+    kingTo = to;
+
+    /* arrocco (960): il re arriva sulla casa della propria torre; in
+     * alternativa la codifica standard re +/-2 (mosse archiviate). In
+     * entrambi i casi non e' una cattura: la torre e' la nostra */
+    if (t == KING && (from & 0x70) == (to & 0x70) &&
+        (board[to] == MAKE_PIECE(ROOK, c) || to == (u8)(from + 2) ||
+         (from >= 2 && to == (u8)(from - 2)))) {
+        if (board[to] == MAKE_PIECE(ROOK, c)) {
+            u8 kside = (u8)((to & 7) > (from & 7));
+            kingTo = (u8)((from & 0x70) | (kside ? 6 : 2));
+            u->rookFrom = to;
+            u->rookTo   = (u8)((from & 0x70) | (kside ? 5 : 3));
+        } else if (to == (u8)(from + 2)) {
+            u->rookFrom = (u8)(to + 1);
+            u->rookTo   = (u8)(to - 1);
+        } else {
+            u->rookFrom = (u8)(to - 2);
+            u->rookTo   = (u8)(to + 1);
+        }
+        u->kingTo = kingTo;
+        cap = 0;
+    }
 
     if (t == PAWN && cap == 0 && epSq >= 0 && to == (u8)epSq) {
         /* en passant */
@@ -635,21 +751,25 @@ static void make_move(u16 m)
                                                  * scatta mai */
 
     if (t == KING) {
-        kingSq[c] = to;
-        if (to == (u8)(from + 2)) {
-            u->rookFrom = (u8)(to + 1);
-            u->rookTo = (u8)(to - 1);
-        } else if (from >= 2 && to == (u8)(from - 2)) {
-            u->rookFrom = (u8)(to - 2);
-            u->rookTo = (u8)(to + 1);
-        }
         if (u->rookFrom != 0xFF) {
-            r = board[u->rookFrom];
-            board[u->rookFrom] = 0;
+            r = MAKE_PIECE(ROOK, c);
+            /* in 960 le case to (= casa della torre), kingTo (colonna
+             * c/g) e rookTo (colonna d/f) possono sovrapporsi a coppie:
+             * prima si libera la casa della torre, poi si sposta la
+             * torre, infine atterra il re */
+            board[to] = 0;
+            if (u->rookFrom != to) board[u->rookFrom] = 0;
             board[u->rookTo] = r;
+            board[kingTo] = pc;
+            kingSq[c] = kingTo;
             key_piece(u->rookFrom, r);
             key_piece(u->rookTo, r);
             evalWhite = (s16)(evalWhite + pval(r, u->rookTo) - pval(r, u->rookFrom));
+            key_piece(to, pc);
+            key_piece(kingTo, pc);
+            evalWhite = (s16)(evalWhite - pval(pc, to) + pval(pc, kingTo));
+        } else {
+            kingSq[c] = to;
         }
     }
 
@@ -684,9 +804,14 @@ static void unmake_move(u16 m)
     board[from] = u->moved;
     board[to] = 0;
     if (u->captured) board[u->capSq] = u->captured;
-    if (u->rookFrom != 0xFF) {
-        board[u->rookFrom] = board[u->rookTo];
-        board[u->rookTo] = 0;
+    if (u->rookFrom != 0xFF) {            /* arrocco */
+        if (u->kingTo != from) board[u->kingTo] = 0;
+        board[u->rookFrom] = MAKE_PIECE(ROOK, side);
+        /* in 960 rookTo puo' coincidere con rookFrom (torre sulla
+         * colonna c/f: non si muove) oppure con from (re che parte
+         * dalla colonna d): in entrambi i casi non va azzerata */
+        if (u->rookTo != from && u->rookTo != u->rookFrom)
+            board[u->rookTo] = 0;
     }
     if (PT(u->moved) == KING) kingSq[PC(u->moved)] = from;
 
@@ -830,6 +955,12 @@ static u8 is_legal(u16 m)
 
     if (PT(pc) == KING) {
         VLOCAL u8 ok;
+        /* arrocco: i controlli completi sono in castle_ok (percorsi e
+         * case battute); il test generico qui sotto non basterebbe */
+        if ((from & 0x70) == (to & 0x70) &&
+            (board[to] == MAKE_PIECE(ROOK, side) || to == (u8)(from + 2) ||
+             (from >= 2 && to == (u8)(from - 2))))
+            return castle_ok(m);
         /* il re va tolto dalla scacchiera: puo' scoprire una linea */
         board[from] = 0;
         ok = (u8)(!attacked(to, (u8)(side ^ 1)));
@@ -871,6 +1002,24 @@ u8 has_legal_moves(void)
 {
     static u16 buf[MAXMOVES];
     return (u8)(legal_moves(buf) != 0);
+}
+
+/* L'UI puo' mandare l'arrocco come re +/-2 (tastiera e1g1): lo si traduce
+ * nella forma re-prende-torre usata dal 960; le mosse normali restano
+ * invariate. */
+u16 castle_normalize(u16 m)
+{
+    u8 from = M_FROM(m), to = M_TO(m);
+
+    if (PT(board[from]) == KING && PC(board[from]) == side &&
+        (from & 0x70) == (to & 0x70) &&
+        board[to] != MAKE_PIECE(ROOK, side)) {
+        if (to == (u8)(from + 2))
+            return MK_MOVE(from, rookHome[side][1], 0);
+        if (from >= 2 && to == (u8)(from - 2))
+            return MK_MOVE(from, rookHome[side][0], 0);
+    }
+    return m;
 }
 
 /* ------------------------------------------------------------------ */
