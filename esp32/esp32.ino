@@ -158,6 +158,28 @@ static void linkWriteByte(byte b) {
     DBG("[chess] TX: byte 0x%02X perso (nessun ack dopo 5 impulsi)\n", b);
 }
 
+/* Pulsante di reset della cartuccia (net iRST -> GPIO15, non cablato al
+ * /RESET del C64): lo gestisce il firmware. Lettura in POLLING con debounce
+ * (l'interrupt su GPIO15, pin di strapping MTDO, causava riavvii casuali:
+ * stessa scelta del firmware c64esp32cart). Alla pressione: C64 tenuto in
+ * reset e ESP32 riavviato; al riavvio linkSetup() rimappa l'EPROM, ripulsa
+ * il reset e il C64 riparte dallo stub con il download della UI. */
+static void pollResetButton(void) {
+  static bool holdSeen = false;
+  static uint32_t holdAt = 0;
+
+  bool low = (digitalRead(resetSwitch) == LOW);
+  if (!low) { holdSeen = false; return; }
+  if (!holdSeen) { holdSeen = true; holdAt = millis(); return; }
+  if (millis() - holdAt < 40) return;    /* debounce: 40 ms di pressione */
+
+  DBG("[chess] pulsante cartuccia: reset C64+ESP32\n");
+  Serial.flush();
+  digitalWrite(oC64RST, LOW);            /* C64 in reset finche' l'ESP32 */
+  delay(50);                             /* si riavvia */
+  ESP.restart();
+}
+
 /* ================================================================== */
 /* Loader della UI (boot da cartuccia)                                 */
 /* ================================================================== */
@@ -745,7 +767,16 @@ void setup() {
 }
 
 void loop() {
+#if defined(USE_C64_BUS)
+  /* timeout breve invece di attesa infinita: ogni ~25 ms si riprende il
+   * controllo per leggere il pulsante di reset della cartuccia. Il C64
+   * resta a posto: attende D7 alto per max ~58 ms e campiona in loop
+   * continuo, quindi non nota la finestra di pochi us in cui D7 e' basso */
+  int cmd = linkReadByte(25);
+  pollResetButton();
+#else
   int cmd = linkReadByte(0);   /* attende un comando (0 = nessun timeout) */
+#endif
   if (cmd < 0) return;
 #if defined(USE_C64_BUS)
   if (cmd == LOADER_REQ) {     /* boot da cartuccia: serve la UI allo stub */

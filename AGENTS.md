@@ -168,6 +168,18 @@ tools/vice_test_timeout.py  esegue test_timeout.prg in x64sc, controlla il bordo
    (ricerca esaustiva del matto in N esatto) e Stockfish; i finali
    tecnici (KRK/KQK/KPK) hanno punteggio di matto Stockfish ma nessuna
    linea fissa (`-`), vedi `docs/ESERCIZI.md`.
+12. **Pulsante di reset della cartuccia** (net `iRST` -> GPIO15, NON
+   cablato al `/RESET` del C64): gestito in polling con debounce 40 ms
+   (`pollResetButton()` chiamata nel `loop()`, mai in interrupt: GPIO15 è
+   pin di strapping MTDO, gli interrupt causavano riavvii casuali nel
+   firmware c64esp32cart). Alla pressione: C64 tenuto in reset e
+   `ESP.restart()`; al riavvio `linkSetup()` tiene `/RESET` basso, rimappa
+   l'EPROM e rilascia: il C64 riparte dallo stub con il download della UI.
+   Per potere leggere il pulsante, nel `loop()` BUS `linkReadByte` usa
+   timeout 25 ms invece di attesa infinita (sicuro: il byte catturato
+   dall'ISR sopravvive al timeout; il lato C64 campiona D7 in loop
+   continuo con timeout ~58 ms). Limito noto: mentre l'ESP32 pensa
+   (dispatch bloccante) il pulsante non viene letto.
 
 ## Insidie già pagate (non reintrodurle)
 

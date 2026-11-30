@@ -97,11 +97,11 @@ static const unsigned char promoType[4] = { KNIGHT, BISHOP, ROOK, QUEEN };
 #define MOVE_ROW   1
 #define VAL_ROW    4
 #define DEPTH_ROW  5
-#define CHECK_ROW  7
+#define CHECK_ROW  6
 #define TIME_YOU_ROW 2
 #define TIME_AI_ROW  3              /* timer subito sotto titolo e mossa AI */
-#define HIST_HEAD    11
-#define HIST_ROW     12
+#define HIST_HEAD    7              /* intestazione sopra l'elenco mosse */
+#define HIST_ROW     8
 #define HIST_ROWS    7
 #define PROMPT_ROW 20
 #define MSG_ROW    21
