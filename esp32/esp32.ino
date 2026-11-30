@@ -11,6 +11,7 @@
  */
 
 #include <Arduino.h>
+#include <esp_system.h>       /* esp_reset_reason(): diagnosi riavvii */
 
 extern "C" {
 #include "chess.h"
@@ -159,19 +160,21 @@ static void linkWriteByte(byte b) {
 }
 
 /* Pulsante di reset della cartuccia (net iRST -> GPIO15, non cablato al
- * /RESET del C64): lo gestisce il firmware. Lettura in POLLING con debounce
- * (l'interrupt su GPIO15, pin di strapping MTDO, causava riavvii casuali:
- * stessa scelta del firmware c64esp32cart). Alla pressione: C64 tenuto in
- * reset e ESP32 riavviato; al riavvio linkSetup() rimappa l'EPROM, ripulsa
- * il reset e il C64 riparte dallo stub con il download della UI. */
+ * /RESET del C64): lo gestisce il firmware. Lettura in POLLING, mai in
+ * interrupt (GPIO15 e' pin di strapping MTDO: nel firmware c64esp32cart
+ * gli interrupt causavano riavvii casuali). Il riavvio richiede una
+ * pressione CONTINUA di BTN_HOLD_MS: la linea e' lunga e col solo pull-up
+ * interno un disturbo che scattasse subito resettarebbe il gioco. Alla
+ * conferma: C64 tenuto in reset e ESP32 riavviato; al riavvio linkSetup()
+ * rimappa l'EPROM, ripulsa il reset e il C64 riparte dallo stub. */
+#define BTN_HOLD_MS 300
 static void pollResetButton(void) {
-  static bool holdSeen = false;
-  static uint32_t holdAt = 0;
+  static uint32_t lowAt = 0;
+  static bool lowSeen = false;
 
-  bool low = (digitalRead(resetSwitch) == LOW);
-  if (!low) { holdSeen = false; return; }
-  if (!holdSeen) { holdSeen = true; holdAt = millis(); return; }
-  if (millis() - holdAt < 40) return;    /* debounce: 40 ms di pressione */
+  if (digitalRead(resetSwitch) != LOW) { lowSeen = false; return; }
+  if (!lowSeen) { lowSeen = true; lowAt = millis(); return; }
+  if (millis() - lowAt < BTN_HOLD_MS) return;
 
   DBG("[chess] pulsante cartuccia: reset C64+ESP32\n");
   Serial.flush();
@@ -759,6 +762,14 @@ static void dispatch(uint8_t cmd) {
 /* ================================================================== */
 
 void setup() {
+#if defined(USE_C64_BUS)
+  /* Diagnosi dei riavvii: se dopo un "crash" del C64 compare un nuovo BOOT
+   * qui, l'ESP32 si e' riavviato (non e' la UI). Motivi tipici: 3 =
+   * ESP.restart() (pulsante), 5 = brownout (alimentazione), 7 = task
+   * watchdog, 4 = panic. */
+  Serial.begin(115200);
+  DBG("[chess] BOOT reset_reason=%d\n", (int)esp_reset_reason());
+#endif
   linkSetup();
   init_engine();
   new_game();
