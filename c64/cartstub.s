@@ -53,11 +53,17 @@ ColdStart:
         sei
         ldx     #$FF
         txs
-        stx     $d016           ; X=$FF: linee VIC come il boot normale
         jsr     $fda3           ; IOINIT: CIA, IRQ, pagina $01 di default
         jsr     $fd50           ; RAMTAS: test RAM, schermo a $0400
         jsr     $fd15           ; RESTOR: vettori IRQ/NMI/BRK di default
         jsr     $ff5b           ; CINT: editor schermo init e pulito
+        lda     #$C8            ; VIC: 40 colonne, niente multicolor. Il VIC
+        sta     $D016           ; si sveglia con $D016 casuale e il KERNAL
+                                ; non lo tocca (unico write KERNAL e' il
+                                ; STX $D016 del reset, con X spazzina):
+                                ; senza questo la scritta esce a blocchi
+        lda     #$15            ; VIC: schermo a $0400 + charset maiuscolo
+        sta     $D018           ; a $1000, coerente con $0288=$04 di CINT
         lda     #$37            ; cart a $8000 visibile + KERNAL: come la
         sta     $01             ; config del bootstrap di riferimento; il
                                 ; crt0 di chessui passa poi a $36 da solo
@@ -140,12 +146,14 @@ DecHi:
         ; (il bootstrap di riferimento copia il loader a $C000 prima del
         ; comando 112 per lo stesso motivo). $C000-$CFFF è sempre RAM,
         ; con qualunque $01 ----
-        ldx     #TailEnd-TailCode
+        ; X contatore e NON bne sul dato: sta non tocca i flag, un bne
+        ; uscirebbe al primo byte $00 della coda (il $00 di jmp ($FB))
+        ldx     #TailEnd-TailCode-1
 CopyTail:
-        dex
         lda     TailCode,x
         sta     $C000,x
-        bne     CopyTail
+        dex
+        bpl     CopyTail        ; ok, la coda è < 128 byte
         jmp     $C000           ; ultimi fetch da EPROM: il DONE non è
                                 ; ancora stato mandato, EXROM è ancora basso
 
