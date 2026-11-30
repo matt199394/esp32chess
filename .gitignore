@@ -16,3 +16,5 @@ esp32/build/
 # editor / OS
 *~
 .DS_Store
+# image cartuccia
+*.crt

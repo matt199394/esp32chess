@@ -19,6 +19,9 @@ extern "C" {
 }
 
 #include "protocol.h"
+#if defined(USE_C64_BUS)
+#include "chessui_prg.h"     /* generato da `make cart` in c64/ (committato) */
+#endif
 
 /* Debug su seriale: SOLO in modalita' BUS (in seriale la Serial e' il
  * trasporto del protocollo, non va sporcata con testo). */
@@ -134,10 +137,11 @@ static void linkSetup() {
   attachInterrupt(C64IO2, isr_io2, FALLING);
 
   /* Boot del C64: senza questi due pin il C64 resta in reset (schermo nero).
-   * EXROM alto = EPROM $8000 NON mappata -> il C64 boota in BASIC normale;
-   * /RESET alto = C64 in run. Poi un impulso di reset per un boot pulito
-   * anche se il C64 e' stato acceso mentre l'ESP32 stava ancora partendo. */
-  pinMode(CLED, OUTPUT);     digitalWrite(CLED, LOW);      /* EXROM alto */
+   * /EXROM basso (CLED HIGH) = EPROM $8000 mappata -> il C64 boota nello stub
+   * (CBM80) che chiede il download della UI; /RESET alto = C64 in run. Poi un
+   * impulso di reset per un boot pulito anche se il C64 e' stato acceso
+   * mentre l'ESP32 stava ancora partendo. */
+  pinMode(CLED, OUTPUT);     digitalWrite(CLED, HIGH);     /* EPROM mappata */
   pinMode(oC64RST, OUTPUT);  digitalWrite(oC64RST, HIGH);  /* run */
   pinMode(resetSwitch, INPUT_PULLUP);
   delay(50);
@@ -152,6 +156,92 @@ static int  linkReadByte(uint32_t timeoutMs) { return busReadByte(timeoutMs); }
 static void linkWriteByte(byte b) {
   if (!busSendByte(b))
     DBG("[chess] TX: byte 0x%02X perso (nessun ack dopo 5 impulsi)\n", b);
+}
+
+/* ================================================================== */
+/* Loader della UI (boot da cartuccia)                                 */
+/* ================================================================== */
+
+/* La cartuccia porta una EEPROM 8K con lo stub (c64/cartstub.s): /GAME alto
+ * fisso, /EXROM pilotato da CLED (HIGH = EPROM mappata a $8000). Al reset il
+ * C64 boota nello stub (firma CBM80), che richiede il download e consuma i
+ * byte in lockstep: ogni byte viaggia con bit 7 = 1 (che e' anche il flag
+ * "pronto" del polling D7 dello stub) e viene ackato con una scrittura su
+ * $DE00. Niente NMI in questa fase: il comando LOADER_REQ arriva come un
+ * comando qualsiasi e qui lo intercettiamo prima del dispatch. */
+#define LOADER_REQ   0xAA
+#define LOADER_ACK   0xA5
+#define LOADER_DONE  0xAB
+#define LOADER_GOACK 0xAC
+#define LOADER_GO    0xDA
+
+/* Un byte (bit 7 gia' a 1) + attesa dell'ack su $DE00. L'ISR io1 ha gia'
+ * abbassato D7: il polling dello stub si blocca finche' il prossimo byte non
+ * e' sul bus. Timeout per non morire nel silenzio (log e proseguo: il C64
+ * rimane su CARICAMENTO e si puo' resettare). */
+static void loaderPutByte(byte b) {
+  outByte(b | 0x80);
+  uint32_t t0 = millis();
+  unsigned spin = 0;
+  while (!dataFromC64) {
+    if (millis() - t0 > 5000) {
+      DBG("[chess] loader: ack perso su byte 0x%02X\n", (int)b);
+      return;
+    }
+    if (++spin >= 256) { spin = 0; yield(); }
+    delayMicroseconds(2);
+  }
+  dataFromC64 = false;
+}
+
+/* Serve chessui.prg allo stub: ACK, header (dst, entry, n) + payload, poi
+ * DONE dal C64 -> rilascio /EXROM (la RAM a $8000-$9FFF torna visibile) e
+ * LOADER_GO finche' lo stub non conferma (GOACK o primo comando del gioco). */
+static void loaderRun(void) {
+  DBG("[chess] loader: richiesta dal C64 (%u byte, entry 0x%04X)\n",
+      (unsigned)CHESSUI_N, (unsigned)CHESSUI_ENTRY);
+  loaderPutByte(LOADER_ACK);
+  loaderPutByte(CHESSUI_DST & 0xFF);
+  loaderPutByte(CHESSUI_DST >> 8);
+  loaderPutByte(CHESSUI_ENTRY & 0xFF);
+  loaderPutByte(CHESSUI_ENTRY >> 8);
+  loaderPutByte(CHESSUI_N & 0xFF);
+  loaderPutByte(CHESSUI_N >> 8);
+  for (uint16_t i = 0; i < CHESSUI_N; i++) {
+    loaderPutByte(pgm_read_byte(&chessuiPrg[i]));
+    if ((i & 0x3FF) == 0) yield();
+  }
+
+  /* Attesa del DONE senza alzare D7: l'ultimo byte del payload e' ancora
+   * sul bus e non deve sembrare un byte "pronto" per il polling dello stub. */
+  outByte(0x00);
+  uint32_t t0 = millis();
+  unsigned spin = 0;
+  while (!dataFromC64) {
+    if (millis() - t0 > 5000) {
+      DBG("[chess] loader: DONE mancante\n");
+      return;                       /* EXROM resta mappata: reset del C64 */
+    }
+    if (++spin >= 256) { spin = 0; yield(); }
+    delayMicroseconds(2);
+  }
+  dataFromC64 = false;
+
+  digitalWrite(CLED, LOW);          /* /EXROM alto: EPROM fuori mappa */
+  delay(10);
+  for (uint8_t i = 0; i < 50; i++) {
+    outByte(LOADER_GO);
+    uint32_t g0 = millis();
+    while (millis() - g0 < 20) {
+      if (dataFromC64) {            /* GOACK o primo comando del gioco */
+        dataFromC64 = false;
+        DBG("[chess] loader: UI consegnata\n");
+        return;
+      }
+      delayMicroseconds(10);
+    }
+  }
+  DBG("[chess] loader: nessun GOACK (il C64 e' partito?)\n");
 }
 
 #else
@@ -599,5 +689,12 @@ void setup() {
 
 void loop() {
   int cmd = linkReadByte(0);   /* attende un comando (0 = nessun timeout) */
-  if (cmd >= 0) dispatch((uint8_t)cmd);
+  if (cmd < 0) return;
+#if defined(USE_C64_BUS)
+  if (cmd == LOADER_REQ) {     /* boot da cartuccia: serve la UI allo stub */
+    loaderRun();
+    return;
+  }
+#endif
+  dispatch((uint8_t)cmd);
 }

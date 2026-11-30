@@ -1,0 +1,141 @@
+; ============================================================================
+; cartstub.s - ESP32CHESS: stub di boot per EEPROM 8K su /ROML ($8000-$9FFF)
+;
+; Configurazione hardware: /GAME alto (mai ponticellato), /EXROM controllato
+; dall'ESP32 (GPIO2 "CLED": HIGH = /EXROM basso = EPROM mappata a $8000).
+;
+; Al reset il KERNAL trova la firma "CBM80" a $8004 e salta al vettore cold
+; start a $8000. Lo stub fa scaricare chessui.prg dall'ESP32:
+;
+;   1. scrive LOADER_REQ su $DE00 (con retry finche' l'ESP32 non risponde);
+;   2. riceve su $DF00 header (dst, entry, n) + payload: ogni byte viaggia
+;      con bit 7 = 1 (il bit 7 e' anche il flag "pronto" del polling D7,
+;      identico al flusso C64->ESP32) e viene ackato con una scrittura su
+;      $DE00; lockstep, un byte per ack, nessuna perdita possibile;
+;   3. manda LOADER_DONE: l'ESP32 rilascia /EXROM (EPROM fuori mappa, la
+;      RAM a $8000-$9FFF torna visibile) e manda LOADER_GO;
+;   4. salta all'entry point del gioco (cc65) in RAM.
+;
+; Mentre /EXROM e' basso il KERNAL deve restare visibile: $01 = $36
+; (LORAM=0, HIRAM=1: BASIC fuori, RAM $A000-$BFFF visibile, KERNAL a $E000).
+; Le scritture sotto la finestra ROM finiscono comunque nella RAM.
+;
+; Niente checksum: il canale e' lockstep (un ack per byte), come il resto
+; del protocollo.
+; ============================================================================
+
+        .setcpu "6502"
+
+LOADER_REQ   = $AA             ; C64 -> ESP32: "mandami la UI"
+LOADER_ACK   = $A5             ; ESP32 -> C64: risposta alla richiesta
+LOADER_DONE  = $AB             ; C64 -> ESP32: payload ricevuto
+LOADER_GOACK = $AC             ; C64 -> ESP32: GO ricevuto, salto
+LOADER_GO    = $DA             ; ESP32 -> C64: /EXROM rilasciato, salta
+
+        .segment "CART"
+
+        .word   ColdStart               ; $8000: vettore cold start
+        .word   ColdStart               ; $8002: vettore warm start
+        .byte   $C3,$C2,$CD,$B8,$B0     ; $8004: firma "CBM80" (bit 7 = 1)
+
+ColdStart:
+        cld
+        sei
+        ldx     #$FF
+        txs
+        lda     #$36            ; KERNAL dentro, BASIC fuori, RAM $A000-$BFFF
+        sta     $01
+        lda     #<NmiRti        ; NMI utente = RTI: il download non deve
+        sta     $0318           ; essere disturbato (nemmeno da RESTORE)
+        lda     #>NmiRti
+        sta     $0319
+
+        ldx     #0              ; avviso su schermo (editor gia' init dal
+PrintMsg:                       ; KERNAL, charset ROM di fabbrica)
+        lda     Msg,x
+        beq     ReqStart
+        jsr     $FFD2           ; CHROUT
+        inx
+        bne     PrintMsg
+
+ReqStart:
+        lda     #LOADER_REQ
+        sta     $DE00           ; l'ISR ESP32 abbassa D7 (non pronto)
+        ldy     #4              ; ~4 passate da ~1 s prima di ritentare
+        ldx     #0
+        stx     $FD
+        stx     $FE
+PollReq:
+        lda     $DF00
+        bpl     GotAck          ; bit 7 alto = byte di risposta
+        inc     $FD
+        bne     PollReq
+        inc     $FE
+        bne     PollReq
+        dey
+        bne     PollReq
+        jmp     ReqStart        ; l'ESP32 non era pronto: ritenta
+GotAck:
+        cmp     #LOADER_ACK
+        bne     ReqStart        ; byte inatteso: ritenta
+        lda     #0
+        sta     $DE00           ; ack della risposta
+
+        ; ---- header: dst lo, dst hi, entry lo, entry hi, n lo, n hi ----
+        jsr     RxByte
+        sta     $FB
+        jsr     RxByte
+        sta     $FC
+        jsr     RxByte
+        pha                     ; entry lo in cima... entry hi sopra
+        jsr     RxByte
+        pha
+        jsr     RxByte
+        sta     $FD             ; n lo
+        jsr     RxByte
+        sta     $FE             ; n hi
+
+        ldy     #0              ; y fisso a 0 per (zp),y
+CopyLoop:
+        jsr     RxByte
+        sta     ($FB),y
+        inc     $FB
+        bne     NoInc
+        inc     $FC
+NoInc:
+        lda     $FD
+        bne     DecHi
+        dec     $FE
+DecHi:
+        dec     $FD
+        lda     $FD
+        ora     $FE
+        bne     CopyLoop
+
+        lda     #LOADER_DONE
+        sta     $DE00
+WaitGo:
+        lda     $DF00
+        bpl     WaitGo
+        cmp     #LOADER_GO
+        bne     WaitGo
+        lda     #LOADER_GOACK
+        sta     $DE00
+        pla                     ; entry hi (pushato per ultimo)
+        sta     $FC
+        pla                     ; entry lo
+        sta     $FB
+        cli                     ; il crt0 cc65 non fa cli: senza IRQ muoiono
+        jmp     ($FB)           ; il timer (clock()) e la tastiera (cgetc)
+
+RxByte:
+        lda     $DF00
+        bpl     RxByte
+        and     #$7F
+        sta     $DE00           ; ack: l'ESP32 puo' preparare il prossimo byte
+        rts
+
+NmiRti:
+        rti
+
+Msg:    .byte   13, "CARICAMENTO DA ESP32", 0

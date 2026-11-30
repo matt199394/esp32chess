@@ -45,6 +45,9 @@ cd c64 && make
 # regressione del timeout di comm_rx_byte (VICE headless, bordo verde = ok)
 cd c64 && make test-timeout
 
+# cartuccia di boot: stub EEPROM 8K + header ESP32 + .crt per VICE
+cd c64 && make cart
+
 # ESP32 motore (seriale)
 arduino-cli compile --fqbn esp32:esp32:mhetesp32minikit esp32
 arduino-cli upload  -p /dev/ttyACM0 --fqbn esp32:esp32:mhetesp32minikit esp32
@@ -130,6 +133,19 @@ tools/vice_test_timeout.py  esegue test_timeout.prg in x64sc, controlla il bordo
    giocatore (giallo) dall'AI (rosa, `COLOR_LIGHTRED`); chi ha mosso per
    ultimo si ricava da `lside` (e' sempre il contrario di chi e' al tratto,
    in ogni punto in cui `h2` e' significativo).
+10. **Boot da cartuccia 8K con loader sull'ESP32**: la UI NON sta in
+   ROM (CODE+RODATA ≈ 27,5K > 16K, e comunque charset `$B000`/schermo
+   `$B800`/stack `$A000-$AFFF` colliderebbero con la finestra ROM di una
+   cart 16K). Schema: EEPROM 8K su /ROML con solo lo stub (`c64/cartstub.s`,
+   `make cart`); /GAME alto FISSO (a massa = Ultimax o ROMH su
+   `$A000-$BFFF`, in entrambi i casi la UI non puo' girare); /EXROM pilotato
+   dall'ESP32 (CLED: HIGH = EPROM mappata, LOW = rilasciata). Al reset lo
+   stub (CBM80) chiede il download su `$DF00` (lockstep, bit 7 = pronto,
+   ack per byte su `$DE00`, niente NMI: vedere "Modalita' loader" in
+   `docs/PROTOCOL.md`); l'ESP32 serve `esp32/chessui_prg.h` (generato da
+   `tools/make_cart.py`, committato) e poi rilascia /EXROM e manda GO.
+   Lo stub fa `cli` prima del salto (il crt0 cc65 non lo fa) e salta
+   all'entry cc65 ($080D) in RAM: il gioco gira identico a oggi.
 
 ## Insidie già pagate (non reintrodurle)
 

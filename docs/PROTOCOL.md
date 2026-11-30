@@ -43,6 +43,43 @@ gli NMI generati dal CIA2 (tasto RESTORE) vengono riconosciuti dal bit 4 di
 `$dd0d` e scartati. `comm_rx_byte` ha un timeout: alla scadenza svuota il
 buffer e ritorna `-1` invece di bloccare il C64.
 
+## Modalita' loader (boot da cartuccia 8K)
+
+La cartuccia porta una EEPROM 8K su /ROML (`$8000-$9FFF`) con lo stub loader
+(`c64/cartstub.s`, immagine generata da `make cart` in `c64/`); `/GAME` resta
+alto, `/EXROM` e' pilotato dall'ESP32 (CLED: HIGH = EPROM mappata, LOW =
+rilasciata). Al reset il C64 boota nello stub (firma `CBM80` a `$8004`), che
+si fa servire la UI dall'ESP32 e poi salta al gioco in RAM. Il flusso, prima
+di qualunque comando normale:
+
+| Passo | Direzione | Byte | Significato |
+|---|---|---|---|
+| 1 | C64 → ESP32 | `$AA` `LOADER_REQ` | richiesta download (retry ogni ~4 s) |
+| 2 | ESP32 → C64 | `$A5` `LOADER_ACK` | ok, arrivo |
+| 3 | ESP32 → C64 | 6 byte | header: dst lo/hi, entry lo/hi, n lo/hi |
+| 4 | ESP32 → C64 | n byte | payload di `chessui.prg` (senza load address) |
+| 5 | C64 → ESP32 | `$AB` `LOADER_DONE` | payload ricevuto |
+| 6 | ESP32 | — | rilascia /EXROM (la RAM `$8000-$9FFF` torna visibile) |
+| 7 | ESP32 → C64 | `$DA` `LOADER_GO` (ripetuto) | salta all'entry |
+| 8 | C64 → ESP32 | `$AC` `LOADER_GOACK` | conferma, jump all'entry point |
+
+Regole del canale loader:
+
+- Ogni byte ESP32 → C64 ha **bit 7 = 1**: e' insieme il flag "pronto" del
+  polling D7 dello stub (`lda $df00 / bpl`) e viene mascherato (`and #$7F`)
+  prima dell'uso. Prima e dopo il payload l'ESP32 mette `$00` sul bus (bit 7
+  basso) perche' il polling dello stub non scatti sul byte vecchio.
+- Ogni byte consumato viene ackato con una scrittura su `$DE00`: canale
+  **lockstep**, un ack per byte, nessuna perdita possibile; niente NMI in
+  questa fase.
+- Lo stub lavora con `$01 = $36` (LORAM=0, HIRAM=1: KERNAL presente, BASIC
+  fuori, RAM `$A000-$BFFF` visibile) e `sei`: le scritture sotto la finestra
+  ROM finiscono comunque nella RAM. Prima del jump fa `cli` (il crt0 cc65
+  non lo fa) e punta `$0318` a un `rti`.
+- Con /GAME a massa nulla di questo funziona: EXROM alto = Ultimax (niente
+  KERNAL), EXROM basso = la finestra ROMH copre `$A000-$BFFF` (charset,
+  schermo e stack della UI) per qualunque `$01`.
+
 ## Messaggi
 
 Tutti i comandi sono **1 byte + eventuali parametri**; tutte le risposte sono
