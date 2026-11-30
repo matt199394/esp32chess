@@ -23,9 +23,10 @@
 ;      riferimento copia il loader a $C000 prima del comando 112);
 ;   4. salta all'entry point del gioco (cc65) in RAM.
 ;
-; Mentre /EXROM e' basso il KERNAL deve restare visibile: $01 = $36
-; (LORAM=0, HIRAM=1: BASIC fuori, RAM $A000-$BFFF visibile, KERNAL a $E000).
-; Le scritture sotto la finestra ROM finiscono comunque nella RAM.
+; Durante la fase stub: $01 = $37 (LORAM=HIRAM=1: cart ROM a $8000, KERNAL
+; a $E000, BASIC a $A000: la fase stub non tocca $A000-$BFFF, non serve
+; RAM lì). Al via il crt0 di chessui ricomputa $01 = ($37 & $F8) | $06 = $36
+; da solo, mettendo fuori BASIC e riportando la RAM a $A000-$BFFF.
 ;
 ; Niente checksum: il canale e' lockstep (un ack per byte), come il resto
 ; del protocollo.
@@ -57,8 +58,9 @@ ColdStart:
         jsr     $fd50           ; RAMTAS: test RAM, schermo a $0400
         jsr     $fd15           ; RESTOR: vettori IRQ/NMI/BRK di default
         jsr     $ff5b           ; CINT: editor schermo init e pulito
-        lda     #$36            ; KERNAL dentro, BASIC fuori, RAM $A000-$BFFF
-        sta     $01
+        lda     #$37            ; cart a $8000 visibile + KERNAL: come la
+        sta     $01             ; config del bootstrap di riferimento; il
+                                ; crt0 di chessui passa poi a $36 da solo
         lda     #<NmiRti        ; NMI utente = RTI: il download non deve
         sta     $0318           ; essere disturbato (nemmeno da RESTORE)
         lda     #>NmiRti
@@ -136,8 +138,8 @@ DecHi:
         ; dopo LOADER_DONE l'ESP32 toglie l'EPROM dalla mappa e $8000-$9FFF
         ; torna RAM, quindi da lì in poi non si può più eseguire da EPROM
         ; (il bootstrap di riferimento copia il loader a $C000 prima del
-        ; comando 112 per lo stesso motivo). Con $01 = $36 $C000-$CFFF è
-        ; sempre RAM, anche con la EPROM mappata ----
+        ; comando 112 per lo stesso motivo). $C000-$CFFF è sempre RAM,
+        ; con qualunque $01 ----
         ldx     #TailEnd-TailCode
 CopyTail:
         dex

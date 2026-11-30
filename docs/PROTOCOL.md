@@ -52,7 +52,7 @@ rilasciata). Al reset il C64 boota nello stub (firma `CBM80` a `$8004`), che
 si fa servire la UI dall'ESP32 e poi salta al gioco in RAM. Via cartuccia il
 KERNAL salta `$FCE2` alla firma `CBM80` **senza** fare IOINIT/RAMTAS/RESTOR/CINT:
 lo stub li rifà lui (`jsr $fda3/$fd50/$fd15/$ff5b`, come il bootstrap di
-riferimento di `c64esp32cart`), quindi `$01 = $36`, `$0318` = `rti`. Il flusso,
+riferimento di `c64esp32cart`), quindi `$01 = $37`, `$0318` = `rti`. Il flusso,
 prima
 di qualunque comando normale:
 
@@ -78,14 +78,17 @@ Regole del canale loader:
 - Ogni byte consumato viene ackato con una scrittura su `$DE00`: canale
   **lockstep**, un ack per byte, nessuna perdita possibile; niente NMI in
   questa fase.
-- Lo stub lavora con `$01 = $36` (LORAM=0, HIRAM=1: KERNAL presente, BASIC
-  fuori, RAM `$A000-$BFFF` visibile) e `sei` dopo l'init KERNAL: le scritture
-  sotto la finestra
-  ROM finiscono comunque nella RAM. Prima del jump fa `cli` (il crt0 cc65
-  non lo fa) e punta `$0318` a un `rti`.
+- Lo stub lavora con `$01 = $37` (LORAM=HIRAM=1: cart ROM a `$8000` e
+  KERNAL a `$E000`, BASIC a `$A000`; la fase stub non scrive mai in
+  `$A000-$BFFF`, quindi non serve la RAM lì) e `sei` dopo l'init KERNAL: le
+  scritture sotto la finestra ROM finiscono comunque nella RAM. Prima del
+  jump fa `cli` (il crt0 cc65 non lo fa) e punta `$0318` a un `rti`; il
+  crt0 di chessui poi ricava `$01 = $36` da solo (BASIC fuori, RAM
+  `$A000-$BFFF` visibile per schermo e stack).
 - **La coda dello stub gira in RAM a `$C000`**: dal DONE in poi l'ESP32
   toglie l'EPROM dalla mappa (`$8000-$9FFF` torna RAM), quindi DONE, attesa
-  GO, GOACK e jump vengono eseguiti da `$C000` (sempre RAM con `$01 = $36`),
+  GO, GOACK e jump vengono eseguiti da `$C000` (sempre RAM con qualunque
+  `$01`),
   copiati lì prima del DONE. Eseguirli da EPROM sarebbe un crash: e' lo
   stesso motivo per cui il bootstrap di riferimento copia il loader a
   `$C000` prima del comando 112. Anche il vettore NMI `$0318` viene
