@@ -136,6 +136,7 @@ Tutti i comandi sono **1 byte + eventuali parametri**; tutte le risposte sono
 | `FAME_LOAD` | `0x46` 'F' | 1 byte: indice partita famosa (0..29) | prepara il replay: `ACK` + n lo + n hi (n = semimosse della partita) |
 | `FAME_NEXT` | `0x50` 'P' | — | applica la prossima semimossa della partita famosa: `MOVED` + flags + mossa lo + mossa hi, oppure `GAME_OVER` a lista esaurita |
 | `END_LOAD`  | `0x53` 'S' | 1 byte: indice finale (0..6) | carica la posizione del finale: `ACK`. L'umano gioca il lato che vince (impostato dall'ESP32); se dopo il carico tocca al motore (difensore) la UI manda `GO` |
+| `EX_LOAD`   | `0x58` 'X' | 1 byte: indice esercizio (0..49) | carica la posizione dell'esercizio: `ACK`. L'umano gioca il lato che risolve (impostato dall'ESP32); se dopo il carico tocca al motore (difensore) la UI manda `GO`. L'indice finisce in `endActive`: `UNDO` e resync ricaricano da qui. `END_LOAD` resta valido (compatibilit\u00e0) |
 | `960_LOAD`  | `0x39` '9' | 8 byte: tipo pezzo (2..6) della traversa bianca a1..h1 | carica una posizione Chess960 (la nera è la specchiata a8..h8): `ACK` se il layout è valido (un re strettamente fra le due torri, una donna, due torri, due cavalli, due alfieri su colori opposti), altrimenti `ILLEGAL` (gli 8 byte vengono comunque consumati). Se dopo il carico tocca al motore (umano nero) l'ESP32 apre con `BEST_MOVE` |
 
 ### ESP32 → C64
@@ -234,6 +235,26 @@ e `c64/endgames.h`, generate e validate da `tools/endgames2h.c` da
 `UNDO` in un finale riparte dalla posizione del finale (non da quella di
 partenza): l'indice del finale attivo vive su entrambi i lati e viene
 azzerato da `NEW_GAME`, `QUIT` e `FAME_LOAD`.
+
+## Esercizi
+
+I 50 esercizi (mati in 1/2 e tecniche su finali) sono in flash su entrambi
+i lati (`esp32/exercises.h` e `c64/exercises.h`, generati e validati da
+`tools/exercises2h.c` da `tools/exercises.txt`):
+
+1. il C64 manda `EX_LOAD` + indice: l'ESP32 carica la posizione (board,
+   lato di tratto, chiave zobrist, storico azzerato, nessun arrocco/en
+   passant) e risponde `ACK`;
+2. se il difensore (motore) \u00e8 al tratto, il C64 manda `GO` e consuma la
+   `BEST_MOVE`;
+3. da qui la partita segue il flusso normale (`MOVE`/`UNDO`/resync).
+
+Sul C64 l'obiettivo dell'esercizio \u00e8 mostrato sul `MSG_ROW` durante
+l'inserimento della mossa; con `v` la soluzione viene mostrata sul
+`PROMPT_ROW`/`MSG_ROW` (solo per i mati: negli esercizi tecnici non esiste
+una linea fissa). `UNDO` riparte dalla posizione dell'esercizio: l'indice
+attivo vive su entrambi i lati e viene azzerato da `NEW_GAME`, `QUIT` e
+`FAME_LOAD`.
 
 ## Flusso di una partita
 

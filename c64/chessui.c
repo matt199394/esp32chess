@@ -34,7 +34,7 @@
 #include "protocol.h"
 #include "comm.h"
 #include "font_writer.h"
-#include "endgames.h"
+#include "exercises.h"
 
 /* ---- tipi (cc65: int = 16 bit) ---- */
 typedef unsigned char  u8;
@@ -75,6 +75,7 @@ typedef signed long    s32;
 #define M_PROMO(m) ((u8)(((m) >> 14) & 3))
 #define MOVE_NONE ((u16)0xFFFF)
 #define MOVE_UNDO ((u16)0xFFFE)     /* richiede from 0x7E/to 0x7F: irraggiungibile */
+#define MOVE_SOL  ((u16)0xFFFD)     /* 'v' in un esercizio: mostra la soluzione */
 
 static const unsigned char promoType[4] = { KNIGHT, BISHOP, ROOK, QUEEN };
 
@@ -120,6 +121,7 @@ static const unsigned char promoType[4] = { KNIGHT, BISHOP, ROOK, QUEEN };
 #define KB_COL     7                 /* prima colonna del testo digitato */
 
 #define FAME_PER_PAGE 10
+#define EX_PER_PAGE   10             /* esercizi per pagina del menu */
 #define LIST_STEP     2              /* righe tra una voce e l'altra */
 
 /* ---- stato locale (solo display) ---- */
@@ -170,10 +172,11 @@ static const char * const fameLabel[FAME_N] = {
 };
 #define FAME_PAGES ((FAME_N + FAME_PER_PAGE - 1) / FAME_PER_PAGE)
 
-/* finali in corso: indice (0xFF = partita normale). Serve a undo e resync:
- * la board locale va ricostruita dalla posizione del finale, non da quella
- * di partenza. Allineato con endActive sull'ESP32. */
-static u8 endActive = 0xFF;
+/* esercizi in corso: indice (0xFF = partita normale). Serve a undo e resync:
+ * la board locale va ricostruita dalla posizione dell'esercizio, non da quella
+ * di partenza. Allineato con endActive sull'ESP32 (che ri usa per gli
+ * esercizi). */
+static u8 exActive = 0xFF;
 
 static u8 humanColor;
 static u8 level;
@@ -620,17 +623,17 @@ static void new_board_local(void) {
     lep = -1;
 }
 
-/* board locale dalla posizione iniziale del finale idx (dati generati,
+/* board locale dalla posizione iniziale dell'esercizio idx (dati generati,
  * a8..h1): la struttura e' la stessa di new_board_local */
-static void end_load_local(u8 idx) {
+static void ex_load_local(u8 idx) {
     u8 i;
 
     memset(lboard, 0, sizeof(lboard));
     for (i = 0; i < 64; i++) {
-        u8 p = endBoard[idx][i];
+        u8 p = exBoard[idx][i];
         if (p) lboard[(u8)(((7 - (i >> 3)) << 4) | (i & 7))] = p;
     }
-    lside = endSide[idx];
+    lside = exSide[idx];
     lep = -1;
 }
 
@@ -1308,8 +1311,62 @@ static u16 move_from_squares(u8 from, u8 to)
     return parse_local(s);
 }
 
+/* obiettivo dell'esercizio sul MSG_ROW: richiamata a ogni ingresso in
+ * get_human_move (che prima lo svuota); in partita normale non fa nulla */
+static void show_goal(void)
+{
+    if (exActive == 0xFF) return;
+    scr_blank(0, MSG_ROW, PANEL_W, COLOR_BLACK);
+    scr_puts(0, MSG_ROW, exGoal[exActive], COL_TITLE);
+}
+
+/* soluzione dell'esercizio ('v'): prima parte sul PROMPT_ROW dopo "SOL:"
+ * (fino a 9 caratteri, spezzata preferibilmente su uno spazio), resto sul
+ * MSG_ROW; i mati hanno al piu' 3 semimosse, quindi entrano. Sugli
+ * esercizi tecnici non c'e' una linea fissa: tocca trovarla. Resta a
+ * schermo finche' non si preme un tasto, poi si riparte dal prompt. */
+static void show_solution(void)
+{
+    const char *s;
+    char part2[14];
+    u8 len = 0, brk, i, l2;
+
+    if (exActive == 0xFF) return;
+    s = exSol[exActive];
+    if (s[0] == '-') {
+        put_msg("TROVALA TU!", COL_TITLE);
+        return;
+    }
+    while (s[len]) len++;
+
+    brk = (u8)((len <= 9) ? len : 9);
+    for (i = 0; i < brk; i++)
+        if (s[i] == ' ') { brk = i; break; }
+    l2 = 0;
+    if (brk < len) {
+        l2 = (u8)(len - brk - 1);
+        if (l2 > 13) l2 = 13;
+        for (i = 0; i < l2; i++)
+            part2[i] = s[brk + 1 + i];
+    }
+    part2[l2] = 0;
+
+    scr_blank(0, PROMPT_ROW, PANEL_W, COLOR_BLACK);
+    scr_blank(0, MSG_ROW, PANEL_W, COLOR_BLACK);
+    scr_puts(0, PROMPT_ROW, "SOL:", COLOR_WHITE);
+    {
+        char part1[10];
+        for (i = 0; i < brk; i++) part1[i] = s[i];
+        part1[brk] = 0;
+        scr_puts(4, PROMPT_ROW, part1, COLOR_YELLOW);
+    }
+    if (brk < len) scr_puts(0, MSG_ROW, part2, COLOR_YELLOW);
+    (void)cgetc();
+}
+
 /* input della mossa umana: tastiera (e2e4) oppure joystick (cursore).
-   Ritorna la mossa scelta, MOVE_UNDO per 'u', MOVE_NONE per uscire. */
+   Ritorna la mossa scelta, MOVE_UNDO per 'u', MOVE_SOL per 'v',
+   MOVE_NONE per uscire. */
 static u16 get_human_move(void)
 {
     char kb[8];
@@ -1321,6 +1378,7 @@ static u16 get_human_move(void)
     scr_blank(0, PROMPT_ROW, PANEL_W, COLOR_BLACK);
     scr_blank(0, MSG_ROW, PANEL_W, COLOR_BLACK);
     scr_puts(0, PROMPT_ROW, "MOSSA:", COLOR_WHITE);
+    show_goal();
 
     joyCursor = find_king(lside);
     joyFrom = 0xFF;
@@ -1336,6 +1394,8 @@ static u16 get_human_move(void)
         if (kbhit()) {
             c = cgetc();
             if (c == 'u' || c == 'U') return MOVE_UNDO;   /* undo immediato */
+            if ((c == 'v' || c == 'V') && exActive != 0xFF)
+                return MOVE_SOL;                          /* soluzione esercizio */
             if (c == 13 || c == 10) {
                 u16 mv;
                 if (klen == 0) continue;
@@ -1664,7 +1724,7 @@ static unsigned char resync_board(void) {
     if (n > 400) { link_error(); return 0; }
 
     histN = 0;
-    if (endActive != 0xFF) end_load_local(endActive);
+    if (exActive != 0xFF) ex_load_local(exActive);
     else                   new_board_local();
     for (i = 0; i < n; i++) {
         b = comm_rx_byte(RX_TIMEOUT_BYTE); if (b < 0) { link_error(); return 0; }
@@ -1731,7 +1791,7 @@ static unsigned char do_undo(void) {
     memcpy(before, lboard, sizeof(lboard));
 
     histN -= 2;
-    if (endActive != 0xFF) end_load_local(endActive);
+    if (exActive != 0xFF) ex_load_local(exActive);
     else                   new_board_local();
     for (i = 0; i < histN; i++) apply_move_local(hist[i]);
     if (histN) {
@@ -2032,38 +2092,78 @@ static u8 replay_loop(u8 idx)
 }
 
 /* ================================================================== */
-/* finali: posizioni archiviate, l'umano gioca il lato che vince       */
+/* esercizi: posizioni archiviate, l'umano gioca il lato che risolve   */
 /* ================================================================== */
 
-/* Sottomenu finali a tutto schermo: cursore con su/giu, fire seleziona,
- * '.' o RUN-STOP indietro. Ritorna 0..END_COUNT-1 o 0xFF se l'utente
- * ripensa. */
-static void end_item_draw(u8 i, u8 selected)
+/* Sottomenu esercizi: 5 pagine da 10 a tutto schermo, come le partite
+ * famose; il cursore si muove con su/giu e si conferma con fire;
+ * sinistra/destra (o SPAZIO) cambiano pagina, '.' o RUN-STOP indietro.
+ * Ritorna 0..EX_COUNT-1 o 0xFF se l'utente ripensa. */
+#define EX_PAGES ((EX_COUNT + EX_PER_PAGE - 1) / EX_PER_PAGE)
+
+static u8 exPage;                      /* pagina corrente (per ex_item_draw) */
+
+static void ex_item_draw(u8 i, u8 selected)
 {
-    list_item((u8)(3 + LIST_STEP * i), selected, endLabel[i]);
+    u8 first = (u8)(exPage * EX_PER_PAGE);
+
+    if ((u8)(first + i) < EX_COUNT)
+        list_item((u8)(3 + LIST_STEP * i), selected, exLabel[first + i]);
 }
 
-static u8 ask_endgames(void)
+static void ex_draw(u8 page)
 {
-    static const u8 ys[END_COUNT] = { 3, 5, 7, 9, 11, 13, 15 };
-    u8 sel = 0, i;
+    u8 i, first = (u8)(page * EX_PER_PAGE), cnt = EX_PER_PAGE;
 
-    list_header("FINALI", "SU/GIU=VOCE  FIRE=OK  .=INDIETRO");
-    for (i = 0; i < END_COUNT; i++)
-        end_item_draw(i, 0);
-
-    while (menu_nav(END_COUNT, ys, &sel, end_item_draw) != MENU_SEL) {}
-    return sel;
+    if ((u8)(first + cnt) > EX_COUNT) cnt = (u8)(EX_COUNT - first);
+    list_header("ESERCIZI", "SU/GIU=VOCE  SIN/DES=PAGINA .=INDIETRO");
+    scr_put(37, 0, to_screen((char)('1' + page)), COL_HINT);
+    scr_put(38, 0, to_screen('/'), COL_HINT);
+    scr_put(39, 0, to_screen((char)('0' + EX_PAGES)), COL_HINT);
+    for (i = 0; i < cnt; i++)
+        ex_item_draw(i, 0);
 }
 
-/* Prepara il finale idx: board locale dai dati generati, END_LOAD
- * sull'ESP32 (che imposta humanColor = lato che vince) e, se tocca al
+static u8 ask_exercises(void)
+{
+    static const u8 ys[EX_PER_PAGE] = { 3, 5, 7, 9, 11, 13, 15, 17, 19, 21 };
+    u8 page = 0, sel = 0, n;
+
+    exPage = 0;
+    ex_draw(page);
+    for (;;) {
+        u8 first = (u8)(page * EX_PER_PAGE);
+
+        n = (u8)(EX_COUNT - first);
+        if (n > EX_PER_PAGE) n = EX_PER_PAGE;
+        if (sel >= n) sel = (u8)(n - 1);
+
+        switch (menu_nav(n, ys, &sel, ex_item_draw)) {
+            case MENU_SEL:
+                return (u8)(first + sel);
+            case MENU_RIGHT:
+                page = (u8)((page + 1) % EX_PAGES);
+                break;
+            case MENU_LEFT:
+                page = (u8)((page + EX_PAGES - 1) % EX_PAGES);
+                break;
+            default:                        /* MENU_BACK */
+                return 0xFF;
+        }
+        exPage = page;
+        sel = 0;
+        ex_draw(page);
+    }
+}
+
+/* Prepara l'esercizio idx: board locale dai dati generati, EX_LOAD
+ * sull'ESP32 (che imposta humanColor = lato che risolve) e, se tocca al
  * motore (difensore), GO. Ritorna come start_new_game:
  * 0 ok, 1 partita finita subito, 2 errore di link. */
-static unsigned char start_endgame(u8 idx)
+static unsigned char start_exercise(u8 idx)
 {
     histN = 0;
-    end_load_local(idx);
+    ex_load_local(idx);
     h1 = h2 = 0xFF;
     hasAiMove = 0;
     checkFlag = 0;
@@ -2078,7 +2178,7 @@ static unsigned char start_endgame(u8 idx)
     show_history();
 
     drain_link();
-    if (comm_tx_byte(CMD_END_LOAD) != 0 || comm_tx_byte(idx) != 0) {
+    if (comm_tx_byte(CMD_EX_LOAD) != 0 || comm_tx_byte(idx) != 0) {
         link_error(); return 2;
     }
     (void)wait_ack();
@@ -2212,6 +2312,10 @@ static u8 game_loop(void) {
             if (do_undo()) return 0;
             continue;
         }
+        if (m == MOVE_SOL) {                  /* 'v': soluzione dell'esercizio */
+            show_solution();
+            continue;
+        }
 
         from = M_FROM(m);
         p = lboard[from];
@@ -2339,7 +2443,7 @@ static u8 ask_color(void)
 static void main_draw(u8 i, u8 selected)
 {
     static const char * const items[5] = {
-        "FAMOSE", "GIOCA", "SCACCHI 960", "FINALI", "CREDITS"
+        "FAMOSE", "GIOCA", "SCACCHI 960", "ESERCIZI", "CREDITS"
     };
 
     menu_item((u8)(3 + 2 * i), selected, items[i],
@@ -2406,7 +2510,7 @@ int main(void)
 
         if (choice == 0) {                     /* partite famose */
             u8 idx = ask_fame();
-            endActive = 0xFF;
+            exActive = 0xFF;
             if (idx != 0xFF) {
                 rc = replay_loop(idx);
                 if (rc == 0) return 0;    /* errore di link */
@@ -2417,36 +2521,36 @@ int main(void)
         if (choice == 2) {                     /* scacchi 960 */
             level = ask_level();
             humanColor = ask_color();
-            endActive = 0xFF;
+            exActive = 0xFF;
             gen_960();
             flip = (humanColor == BLACK) ? 1 : 0;
             rc = start_960_game();
             if (rc == 2) return 1;
             if (rc == 1) {          /* finita subito: Q gia' premuto */
-                endActive = 0xFF;
+                exActive = 0xFF;
                 continue;
             }
             /* 0 = link morto: esci; 1/2 = game over o Q: menu */
             if (game_loop() == 0) return 0;
-            endActive = 0xFF;
+            exActive = 0xFF;
             continue;
         }
 
-        if (choice == 3) {                     /* finali */
-            u8 idx = ask_endgames();
+        if (choice == 3) {                     /* esercizi */
+            u8 idx = ask_exercises();
             if (idx != 0xFF) {
-                humanColor = endWinner[idx];  /* l'umano gioca il lato che vince */
-                endActive = idx;
+                humanColor = exWinner[idx];  /* l'umano gioca il lato che vince */
+                exActive = idx;
                 flip = (humanColor == BLACK) ? 1 : 0;
-                rc = start_endgame(idx);
+                rc = start_exercise(idx);
                 if (rc == 2) return 1;
                 if (rc == 1) {          /* finita subito: Q gia' premuto */
-                    endActive = 0xFF;
+                    exActive = 0xFF;
                     continue;
                 }
                 /* 0 = link morto: esci; 1/2 = game over o Q: menu */
                 if (game_loop() == 0) return 0;
-                endActive = 0xFF;
+                exActive = 0xFF;
                 continue;
             }
             continue;
@@ -2460,7 +2564,7 @@ int main(void)
         /* gioco normale: livello e colore, poi partita */
         level = ask_level();
         humanColor = ask_color();
-        endActive = 0xFF;
+        exActive = 0xFF;
 
         flip = (humanColor == BLACK) ? 1 : 0;
 

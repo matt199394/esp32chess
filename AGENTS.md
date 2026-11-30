@@ -20,7 +20,7 @@ c64esp32cart), il **C64 fa solo da UI** (scacchiera, tastiera, testo, suoni).
   joystick port 2,
   menu a cursore (freccia laterale, su/giu joystick, fire = seleziona;
   tasti CRSR e RETURN come equivalente tastiera, '.' = indietro;
-  principale a 5 voci: FAMOSE, GIOCA, SCACCHI 960, FINALI, CREDITS),
+  principale a 5 voci: FAMOSE, GIOCA, SCACCHI 960, ESERCIZI, CREDITS),
   doppio timer (giocatore/AI, una riga sotto il titolo), mossa del giocatore
   mostrata subito (snapshot/restore),
   avviso "SCACCO!" (rosso = sei sotto scacco, giallo = hai dato scacco),
@@ -151,6 +151,23 @@ tools/vice_test_timeout.py  esegue test_timeout.prg in x64sc, controlla il bordo
    `linkSetup()` tiene /RESET del C64 basso finche' EPROM e bus sono pronti,
    perche' CINT non tocca `$DD00` (banca VIC) e un avvio libero durante il
    boot dell'ESP32 mostra schermata sporca.
+11. **Esercizi al posto dei finali**: la voce ESERCIZI del menu carica una
+   di 50 posizioni (`CMD_EX_LOAD 0x58`): l'indice finisce in `endActive`
+   sull'ESP32 e `exActive` sulla UI (stesso valore), cosi' UNDO/resync
+   gia' funzionano senza tocchi. Dati in
+   `tools/exercises.txt` -> `tools/exercises2h.c` (valida con il motore
+   vero) -> `esp32/exercises.h` + `c64/exercises.h` (committati). Obiettivo
+   sul MSG_ROW a ogni inserimento mossa (`show_goal()`); `v` in un
+   esercizio mostra la soluzione (`MOVE_SOL`, solo se `exActive != 0xFF`:
+   in partita normale `v` resta un carattere qualunque). ATENZIONE al
+   budget: CODE+RODATA+DATA+INIT+BSS devono stare sotto `$A000` (stack
+   sopra, charset `$B000`, schermo `$B800`): l'header C64 usa larghezze
+   esatte calcolate dal generatore (ogni byte di RODATA spinge la BSS),
+   dopo l'inserto la BSS finisce a `$9D7B` con ~645 byte di margine.
+   Posizioni e soluzioni dei mati verificate a monte con python-chess
+   (ricerca esaustiva del matto in N esatto) e Stockfish; i finali
+   tecnici (KRK/KQK/KPK) hanno punteggio di matto Stockfish ma nessuna
+   linea fissa (`-`), vedi `docs/ESERCIZI.md`.
 
 ## Insidie già pagate (non reintrodurle)
 

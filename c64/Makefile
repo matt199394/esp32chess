@@ -14,7 +14,7 @@ CFLAGS = -t c64 -Oirs -m chessui.map -Wl -D,__STACKSIZE__=0x1000 -Wl -D,__HIMEM_
 
 all: chessui.prg
 
-chessui.prg: chessui.c comm.s comm.h protocol.h font_writer.h endgames.h
+chessui.prg: chessui.c comm.s comm.h protocol.h font_writer.h exercises.h
 	$(CC65) $(CFLAGS) -o chessui.prg chessui.c comm.s
 
 # Cartuccia di boot 8K: stub loader su /ROML ($8000, /GAME alto, /EXROM

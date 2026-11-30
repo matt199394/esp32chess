@@ -23,6 +23,10 @@
                              * risponde ACK e carica la posizione (l'umano
                              * gioca il lato che vince); se dopo il carico
                              * tocca al motore la UI manda CMD_GO */
+#define CMD_EX_LOAD   0x58   /* 'X' + 1 byte: indice esercizio (0..EX_COUNT-1);
+                             * risponde ACK e carica la posizione (l'umano
+                             * gioca il lato che risolve); se dopo il carico
+                             * tocca al motore la UI manda CMD_GO */
 #define CMD_960_LOAD  0x39   /* '9' + 8 byte: tipo pezzo (2..6) per la traversa
                              * bianca a1..h1 (la nera e' la specchiata a8..h8);
                              * risponde ACK o RSP_ILLEGAL se il layout non

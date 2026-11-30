@@ -16,6 +16,7 @@ extern "C" {
 #include "chess.h"
 #include "famous_games.h"
 #include "endgames.h"
+#include "exercises.h"
 }
 
 #include "protocol.h"
@@ -513,6 +514,46 @@ static void handleEndLoad(void) {
   linkWriteByte(RSP_ACK);
 }
 
+/* ---- esercizi: posizioni iniziali dall'archivio in flash ---- */
+
+/* Carica la posizione dell'esercizio idx (stessa procedura dei finali;
+ * nessun diritto di arrocco e nessuna casa en passant nei 50 esercizi).
+ * L'indice finisce in endActive: UNDO e resync ricaricano da qui. */
+static void load_exercise(uint8_t idx) {
+  u8 i, sq;
+
+  new_game();
+  for (i = 0; i < 128; i++) board[i] = 0;
+  for (i = 0; i < 64; i++) {
+    u8 p = exBoard[idx][i];
+    if (p) board[(u8)(((7 - (i >> 3)) << 4) | (i & 7))] = p;
+  }
+  side = exSide[idx];
+  castle = 0;
+  epSq = -1;
+  halfmove = 0;
+  for (sq = 0; sq < 128; sq++) {
+    if (sq & 0x88) continue;
+    if (PT(board[sq]) == KING) kingSq[PC(board[sq])] = sq;
+  }
+  refresh_eval();
+  compute_key();
+  reset_history();
+  gameHistN = 0;
+  humanColor = exWinner[idx];   /* l'umano gioca il lato che risolve */
+  endActive = idx;
+}
+
+static void handleExLoad(void) {
+  int idx = linkReadByte(2000);
+  if (idx < 0 || (u8)idx >= EX_COUNT) {
+    linkWriteByte(RSP_ILLEGAL);
+    return;
+  }
+  load_exercise((uint8_t)idx);
+  linkWriteByte(RSP_ACK);
+}
+
 /* ---- Chess960: posizione iniziale casuale, arrocco completo FIDE ---- */
 
 /* Ricarica la posizione 960 data (traversa bianca in layout[0..7], la nera
@@ -687,6 +728,7 @@ static void dispatch(uint8_t cmd) {
     case CMD_FAME_LOAD: handleFameLoad(); break;
     case CMD_FAME_NEXT: handleFameNext(); break;
     case CMD_END_LOAD:  handleEndLoad();  break;
+    case CMD_EX_LOAD:   handleExLoad();   break;
     case CMD_960_LOAD:  handle960Load();  break;
     default: break;                       /* comando ignoto: ignora */
   }
