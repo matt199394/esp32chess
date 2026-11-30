@@ -5,7 +5,9 @@
 ; dall'ESP32 (GPIO2 "CLED": HIGH = /EXROM basso = EPROM mappata a $8000).
 ;
 ; Al reset il KERNAL trova la firma "CBM80" a $8004 e salta al vettore cold
-; start a $8000. Lo stub fa scaricare chessui.prg dall'ESP32:
+; start a $8000 SENZA passare da $FCE2->RAMTAS/IOINIT/CINT: lo stub deve
+; rifare l'init del KERNAL (IOINIT/RAMTAS/RESTOR/CINT) prima di tutto.
+; Lo stub fa scaricare chessui.prg dall'ESP32:
 ;
 ;   1. scrive LOADER_REQ su $DE00 (con retry finche' l'ESP32 non risponde);
 ;   2. riceve su $DF00 header (dst, entry, n) + payload: ogni byte viaggia
@@ -36,13 +38,20 @@ LOADER_GO    = $DA             ; ESP32 -> C64: /EXROM rilasciato, salta
 
         .word   ColdStart               ; $8000: vettore cold start
         .word   ColdStart               ; $8002: vettore warm start
-        .byte   $C3,$C2,$CD,$B8,$B0     ; $8004: firma "CBM80" (bit 7 = 1)
+        .byte   $C3,$C2,$CD,$38,$30     ; $8004: firma "CBM80": "8"=$38 e
+                                        ; "0"=$30 SENZA bit 7, identici alla
+                                        ; tabella che il KERNAL confronta a $FD10
 
 ColdStart:
         cld
         sei
         ldx     #$FF
         txs
+        stx     $d016           ; X=$FF: linee VIC come il boot normale
+        jsr     $fda3           ; IOINIT: CIA, IRQ, pagina $01 di default
+        jsr     $fd50           ; RAMTAS: test RAM, schermo a $0400
+        jsr     $fd15           ; RESTOR: vettori IRQ/NMI/BRK di default
+        jsr     $ff5b           ; CINT: editor schermo init e pulito
         lda     #$36            ; KERNAL dentro, BASIC fuori, RAM $A000-$BFFF
         sta     $01
         lda     #<NmiRti        ; NMI utente = RTI: il download non deve
@@ -50,8 +59,8 @@ ColdStart:
         lda     #>NmiRti
         sta     $0319
 
-        ldx     #0              ; avviso su schermo (editor gia' init dal
-PrintMsg:                       ; KERNAL, charset ROM di fabbrica)
+        ldx     #0              ; avviso su schermo (editor init sopra da
+PrintMsg:                       ; CINT, charset ROM di fabbrica)
         lda     Msg,x
         beq     ReqStart
         jsr     $FFD2           ; CHROUT

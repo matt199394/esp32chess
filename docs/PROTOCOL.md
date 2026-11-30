@@ -49,7 +49,11 @@ La cartuccia porta una EEPROM 8K su /ROML (`$8000-$9FFF`) con lo stub loader
 (`c64/cartstub.s`, immagine generata da `make cart` in `c64/`); `/GAME` resta
 alto, `/EXROM` e' pilotato dall'ESP32 (CLED: HIGH = EPROM mappata, LOW =
 rilasciata). Al reset il C64 boota nello stub (firma `CBM80` a `$8004`), che
-si fa servire la UI dall'ESP32 e poi salta al gioco in RAM. Il flusso, prima
+si fa servire la UI dall'ESP32 e poi salta al gioco in RAM. Via cartuccia il
+KERNAL salta `$FCE2` alla firma `CBM80` **senza** fare IOINIT/RAMTAS/RESTOR/CINT:
+lo stub li rifà lui (`jsr $fda3/$fd50/$fd15/$ff5b`, come il bootstrap di
+riferimento di `c64esp32cart`), quindi `$01 = $36`, `$0318` = `rti`. Il flusso,
+prima
 di qualunque comando normale:
 
 | Passo | Direzione | Byte | Significato |
@@ -73,9 +77,13 @@ Regole del canale loader:
   **lockstep**, un ack per byte, nessuna perdita possibile; niente NMI in
   questa fase.
 - Lo stub lavora con `$01 = $36` (LORAM=0, HIRAM=1: KERNAL presente, BASIC
-  fuori, RAM `$A000-$BFFF` visibile) e `sei`: le scritture sotto la finestra
+  fuori, RAM `$A000-$BFFF` visibile) e `sei` dopo l'init KERNAL: le scritture
+  sotto la finestra
   ROM finiscono comunque nella RAM. Prima del jump fa `cli` (il crt0 cc65
   non lo fa) e punta `$0318` a un `rti`.
+- Dopo il boot da cartuccia non chiamare mai CLR (`$a659`) né il relink BASIC
+  (`$a533`): `TXTTAB`/`VARTAB` contengono spazzatura e il Basic si blocca
+  (cartella di riferimento `c64esp32cart`, `boot_loader.inc`).
 - Con /GAME a massa nulla di questo funziona: EXROM alto = Ultimax (niente
   KERNAL), EXROM basso = la finestra ROMH copre `$A000-$BFFF` (charset,
   schermo e stack della UI) per qualunque `$01`.
