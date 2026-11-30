@@ -184,6 +184,13 @@ tools/vice_test_timeout.py  esegue test_timeout.prg in x64sc, controlla il bordo
    dall'ISR sopravvive al timeout; il lato C64 campiona D7 in loop
    continuo con timeout ~58 ms). Limito noto: mentre l'ESP32 pensa
    (dispatch bloccante) il pulsante non viene letto.
+13. **Prova UI da SD2IEC** (`-DUI_FROM_SD` nel firmware): l'EPROM resta
+   SEMPRE fuori mappa (CLED LOW) e il C64 boota il BASIC; la UI si carica
+   con `LOAD"CHESSUI",8,1` + `RUN` da SD2IEC (`c64/chessui.prg`, header
+   BASIC SYS 2061 = entry $080D, committato apposta per la prova). La
+   comunicazione $DE00/$DF00+NMI non dipende da /EXROM. Utile per
+   discriminare i reset spontanei del C64: se il blu fisso persiste anche
+   da SD, la via stub/EPROM non c'entra (alimentazione/contatti).
 
 ## Insidie già pagate (non reintrodurle)
 

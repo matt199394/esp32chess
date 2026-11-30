@@ -143,9 +143,18 @@ static void linkSetup() {
    * il C64 boota nello stub (CBM80) che chiede il download della UI; /RESET
    * alto = C64 in run. Se il C64 restasse libero mentre l'ESP32 e' ancora in
    * boot (pin in alta impedenza) partirebbe con il bus in uno stato qualunque
-   * e booterebbe due volte: cosi' parte una volta sola, a bus pronto. */
+   * e booterebbe due volte: cosi' parte una volta sola, a bus pronto.
+   * Con UI_FROM_SD (prova: UI caricata da SD2IEC con LOAD/RUN, niente stub)
+   * l'EPROM resta SEMPRE fuori mappa e il C64 boota il BASIC: il gioco si
+   * carica da disco e parla con l'ESP32 via $DE00/$DF00+NMI, che non
+   * dipendono da /EXROM. */
   pinMode(oC64RST, OUTPUT);  digitalWrite(oC64RST, LOW);   /* reset tenuto */
-  pinMode(CLED, OUTPUT);     digitalWrite(CLED, HIGH);     /* EPROM mappata */
+  pinMode(CLED, OUTPUT);
+#if defined(UI_FROM_SD)
+  digitalWrite(CLED, LOW);     /* EPROM fuori mappa: C64 in BASIC */
+#else
+  digitalWrite(CLED, HIGH);     /* EPROM mappata */
+#endif
   pinMode(resetSwitch, INPUT_PULLUP);
   delay(250);
   digitalWrite(oC64RST, HIGH);                             /* run */
