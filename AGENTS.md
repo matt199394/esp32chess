@@ -121,6 +121,15 @@ tools/vice_test_timeout.py  esegue test_timeout.prg in x64sc, controlla il bordo
    in `unmake_move` non azzerare `rookTo` se coincide con `rookFrom` o `from`.
    Stesso ordine in `apply_move_local()` sulla UI. Validato con self-play
    (make/unmake round-trip + posKey incrementale) e perft standard 1-5.
+9. **Undo `u` a ridisegno selettivo**: la board locale viene comunque
+   ricostruita dall'inizio (regola 6), ma a schermo si ridisegnano SOLO le
+   case il cui pezzo e' cambiato (la differenza board/board copre anche
+   arrocco ed en passant) piu' le evidenziazioni spostate: vecchia e nuova
+   ultima mossa, selezione del giocatore, cursore joystick. Niente piu'
+   `draw_board()` sull'undo. I colori di evidenziazione distinguono il
+   giocatore (giallo) dall'AI (rosa, `COLOR_LIGHTRED`); chi ha mosso per
+   ultimo si ricava da `lside` (e' sempre il contrario di chi e' al tratto,
+   in ogni punto in cui `h2` e' significativo).
 
 ## Insidie già pagate (non reintrodurle)
 

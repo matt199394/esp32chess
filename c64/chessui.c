@@ -714,15 +714,21 @@ static u8 piece_code(u8 p, u8 cr, u8 cc)
     return (u8)(base + t * 9 + cr * 3 + cc);
 }
 
-/* colore della casa: giallo = destinazione ultima mossa o selezione,
-   cyan = cursore joystick, altrimenti chiaro/scuro a scacchiera */
+/* colore della casa: giallo = selezione del giocatore o la sua ultima
+   mossa, rosa = ultima mossa dell'AI, cyan = cursore joystick,
+   altrimenti chiaro/scuro a scacchiera. Chi ha mosso per ultimo si ricava
+   da lside (chi e' al tratto adesso e' sempre il contrario dell'ultimo che
+   ha mosso, in ogni punto in cui h2 e' significativo). */
 static u8 square_color(u8 sq)
 {
     u8 rank = (u8)(sq >> 4);
     u8 file = (u8)(sq & 7);
 
     if (!emptyBoard) {
-        if (sq == h2 || sq == joyFrom) return COLOR_YELLOW;
+        if (sq == joyFrom) return COLOR_YELLOW;
+        if (sq == h2)
+            return (u8)(((u8)(lside ^ 1)) == humanColor ? COLOR_YELLOW
+                                                        : COLOR_LIGHTRED);
         if (sq == joyCursor) return COLOR_CYAN;
     }
     return (u8)(((rank + file) & 1) ? COLOR_GRAY3 : COLOR_BLUE);
@@ -758,7 +764,7 @@ static void draw_board(void)
 
     scr_clear();
     scr_puts(0, 0, "ESP32CHESS", COL_TITLE);
-    scr_puts(11, 0, "V23", COL_HINT);  /* marcatore build: se non appare,
+    scr_puts(11, 0, "V24", COL_HINT);  /* marcatore build: se non appare,
                                             sulla C64 gira un .prg vecchio */
 
     if (!emptyBoard)
@@ -1710,6 +1716,10 @@ static unsigned char recover_link(void) {
 /* Ritorna 0 ok, 1 se il collegamento e' morto (game_loop deve uscire). */
 static unsigned char do_undo(void) {
     u16 i;
+    u8 r, f, sq;
+    static u8 before[128];            /* board 0x88 prima dell'undo */
+    u8 oh2 = h2, oFrom = joyFrom, oCur = joyCursor;
+
     if (histN < 2) {
         put_msg("NIENTE UNDO", COLOR_LIGHTRED);
         sfx_error();
@@ -1718,6 +1728,8 @@ static unsigned char do_undo(void) {
     if (comm_tx_byte(CMD_UNDO) != 0)
         return recover_link() ? 0 : 1;
     (void)wait_ack();
+
+    memcpy(before, lboard, sizeof(lboard));
 
     histN -= 2;
     if (endActive != 0xFF) end_load_local(endActive);
@@ -1732,7 +1744,21 @@ static unsigned char do_undo(void) {
     hasAiMove = 0;
     checkFlag = 0;
     drawNote = 0;
-    draw_board();
+    joyFrom = 0xFF;
+    joyCursor = 0xFF;
+
+    /* ridisegno solo delle case toccate dall'undo: pezzi spostati o
+     * catturati (arrocco ed en passant compresi, la differenza board/board
+     * li copre) piu' le evidenziazioni spostate (vecchia e nuova ultima
+     * mossa, selezione del giocatore, cursore joystick) */
+    for (r = 0; r < 8; r++) {
+        for (f = 0; f < 8; f++) {
+            sq = (u8)((r << 4) | f);
+            if (before[sq] != lboard[sq] || sq == oh2 || sq == h2 ||
+                sq == oFrom || sq == oCur)
+                draw_square(sq);
+        }
+    }
     show_history();
     show_status();
     show_timers();
