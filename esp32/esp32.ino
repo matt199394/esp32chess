@@ -178,8 +178,9 @@ static void linkWriteByte(byte b) {
 /* Un byte (bit 7 gia' a 1) + attesa dell'ack su $DE00. L'ISR io1 ha gia'
  * abbassato D7: il polling dello stub si blocca finche' il prossimo byte non
  * e' sul bus. Timeout per non morire nel silenzio (log e proseguo: il C64
- * rimane su CARICAMENTO e si puo' resettare). */
-static void loaderPutByte(byte b) {
+ * rimane su CARICAMENTO e si puo' resettare). Usato per LOADER_ACK (byte
+ * intero letto dallo stub col test bit 7) e per i nibble del payload. */
+static void loaderPutRaw(byte b) {
   outByte(b | 0x80);
   uint32_t t0 = millis();
   unsigned spin = 0;
@@ -194,13 +195,23 @@ static void loaderPutByte(byte b) {
   dataFromC64 = false;
 }
 
-/* Serve chessui.prg allo stub: ACK, header (dst, entry, n) + payload, poi
- * DONE dal C64 -> rilascio /EXROM (la RAM a $8000-$9FFF torna visibile) e
- * LOADER_GO finche' lo stub non conferma (GOACK o primo comando del gioco). */
+/* Header e payload viaggiano come DUE nibble per byte, ciascuno con bit 7 =
+ * 1: il bit 7 e' solo il flag "pronto" del polling D7 dello stub e non puo'
+ * anche portare dati (lo stub fa and #$0F, quindi un byte intero con bit 7
+ * di dati perderebbe quel bit). Ogni nibble viene ackato. */
+static void loaderPutByte(byte b) {
+  loaderPutRaw(b >> 4);
+  loaderPutRaw(b & 0x0F);
+}
+
+/* Serve chessui.prg allo stub: ACK (byte intero), header (dst, entry, n) +
+ * payload (a nibble), poi DONE dal C64 -> rilascio /EXROM (la RAM a
+ * $8000-$9FFF torna visibile) e LOADER_GO finche' lo stub non conferma
+ * (GOACK o primo comando del gioco). */
 static void loaderRun(void) {
   DBG("[chess] loader: richiesta dal C64 (%u byte, entry 0x%04X)\n",
       (unsigned)CHESSUI_N, (unsigned)CHESSUI_ENTRY);
-  loaderPutByte(LOADER_ACK);
+  loaderPutRaw(LOADER_ACK);
   loaderPutByte(CHESSUI_DST & 0xFF);
   loaderPutByte(CHESSUI_DST >> 8);
   loaderPutByte(CHESSUI_ENTRY & 0xFF);
@@ -241,7 +252,12 @@ static void loaderRun(void) {
       delayMicroseconds(10);
     }
   }
-  DBG("[chess] loader: nessun GOACK (il C64 e' partito?)\n");
+  /* Nessun GOACK in ~1 s: il C64 e' fermo o resettato. Rimappo l'EPROM cosi'
+   * un reset del C64 riparte dallo stub e ritenta il boot da cartuccia
+   * (sicuro: il loop esce anche su qualunque scrittura del C64, quindi se
+   * il gioco fosse vivo non si arriverebbe qui). */
+  digitalWrite(CLED, HIGH);         /* /EXROM basso: EPROM di nuovo mappata */
+  DBG("[chess] loader: nessun GOACK, EPROM rimappata (reset del C64 per ritentare)\n");
 }
 
 #else

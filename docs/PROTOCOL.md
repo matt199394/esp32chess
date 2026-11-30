@@ -69,10 +69,12 @@ di qualunque comando normale:
 
 Regole del canale loader:
 
-- Ogni byte ESP32 → C64 ha **bit 7 = 1**: e' insieme il flag "pronto" del
-  polling D7 dello stub (`lda $df00 / bpl`) e viene mascherato (`and #$7F`)
-  prima dell'uso. Prima e dopo il payload l'ESP32 mette `$00` sul bus (bit 7
-  basso) perche' il polling dello stub non scatti sul byte vecchio.
+- Ogni trasferimento ESP32 → C64 ha **bit 7 = 1**: e' solo il flag "pronto"
+  del polling D7 dello stub (`lda $df00 / bmi`), non può portare dati. Per
+  questo header e payload viaggiano come **due nibble per byte** (ognuno
+  mascherato con `and #$0F`); `LOADER_ACK` e `LOADER_GO` restano byte interi
+  (hanno già bit 7 = 1). Prima e dopo il payload l'ESP32 mette `$00` sul bus
+  (bit 7 basso) perche' il polling dello stub non scatti sul byte vecchio.
 - Ogni byte consumato viene ackato con una scrittura su `$DE00`: canale
   **lockstep**, un ack per byte, nessuna perdita possibile; niente NMI in
   questa fase.
@@ -81,6 +83,15 @@ Regole del canale loader:
   sotto la finestra
   ROM finiscono comunque nella RAM. Prima del jump fa `cli` (il crt0 cc65
   non lo fa) e punta `$0318` a un `rti`.
+- **La coda dello stub gira in RAM a `$C000`**: dal DONE in poi l'ESP32
+  toglie l'EPROM dalla mappa (`$8000-$9FFF` torna RAM), quindi DONE, attesa
+  GO, GOACK e jump vengono eseguiti da `$C000` (sempre RAM con `$01 = $36`),
+  copiati lì prima del DONE. Eseguirli da EPROM sarebbe un crash: e' lo
+  stesso motivo per cui il bootstrap di riferimento copia il loader a
+  `$C000` prima del comando 112. Anche il vettore NMI `$0318` viene
+  ripuntato a un `rti` in RAM prima del DONE.
+- Se il GOACK non arriva in ~1 s l'ESP32 rimappa l'EPROM: un reset del C64
+  riparte dallo stub e ritenta il boot da cartuccia.
 - Dopo il boot da cartuccia non chiamare mai CLR (`$a659`) né il relink BASIC
   (`$a533`): `TXTTAB`/`VARTAB` contengono spazzatura e il Basic si blocca
   (cartella di riferimento `c64esp32cart`, `boot_loader.inc`).

@@ -11,11 +11,16 @@
 ;
 ;   1. scrive LOADER_REQ su $DE00 (con retry finche' l'ESP32 non risponde);
 ;   2. riceve su $DF00 header (dst, entry, n) + payload: ogni byte viaggia
-;      con bit 7 = 1 (il bit 7 e' anche il flag "pronto" del polling D7,
-;      identico al flusso C64->ESP32) e viene ackato con una scrittura su
-;      $DE00; lockstep, un byte per ack, nessuna perdita possibile;
-;   3. manda LOADER_DONE: l'ESP32 rilascia /EXROM (EPROM fuori mappa, la
-;      RAM a $8000-$9FFF torna visibile) e manda LOADER_GO;
+;      come due nibble, ciascuno con bit 7 = 1 che fa anche da flag
+;      "pronto" per il polling D7 (il bit 7 non puo' portare dati: il
+;      canale C64->ESP32 lo usa come flow control), e ogni nibble viene
+;      ackato con una scrittura su $DE00; lockstep, nessuna perdita possibile;
+;   3. copia la coda (DONE, attesa GO, ack, jump) in RAM a $C000 e manda
+;      LOADER_DONE: l'ESP32 rilascia /EXROM (EPROM fuori mappa, la RAM a
+;      $8000-$9FFF torna visibile) e manda LOADER_GO. La coda DEVE girare in
+;      RAM: dall'ESPROM esce dalla mappa nessun byte di codice può più
+;      essere letto da $8000-$9FFF (stesso motivo per cui il bootstrap di
+;      riferimento copia il loader a $C000 prima del comando 112);
 ;   4. salta all'entry point del gioco (cc65) in RAM.
 ;
 ; Mentre /EXROM e' basso il KERNAL deve restare visibile: $01 = $36
@@ -76,7 +81,8 @@ ReqStart:
         stx     $FE
 PollReq:
         lda     $DF00
-        bpl     GotAck          ; bit 7 alto = byte di risposta
+        bmi     GotAck          ; bit 7 alto = byte di risposta (bmi, non bpl:
+                                ; bpl saltava sul byte "non pronto")
         inc     $FD
         bne     PollReq
         inc     $FE
@@ -121,8 +127,33 @@ DecHi:
         ora     $FE
         bne     CopyLoop
 
+        pla                     ; entry hi (pushato per ultimo)
+        sta     $FC
+        pla                     ; entry lo
+        sta     $FB
+
+        ; ---- La coda (DONE, attesa GO, ack, jump) gira in RAM a $C000:
+        ; dopo LOADER_DONE l'ESP32 toglie l'EPROM dalla mappa e $8000-$9FFF
+        ; torna RAM, quindi da lì in poi non si può più eseguire da EPROM
+        ; (il bootstrap di riferimento copia il loader a $C000 prima del
+        ; comando 112 per lo stesso motivo). Con $01 = $36 $C000-$CFFF è
+        ; sempre RAM, anche con la EPROM mappata ----
+        ldx     #TailEnd-TailCode
+CopyTail:
+        dex
+        lda     TailCode,x
+        sta     $C000,x
+        bne     CopyTail
+        jmp     $C000           ; ultimi fetch da EPROM: il DONE non è
+                                ; ancora stato mandato, EXROM è ancora basso
+
+TailCode:                       ; eseguito da $C000 (RAM)
+        lda     #<TailNmiRam    ; NMI -> RTI in RAM: col DONE l'EPROM esce
+        sta     $0318           ; dalla mappa e il vecchio NmiRti sparirebbe
+        lda     #>TailNmiRam
+        sta     $0319
         lda     #LOADER_DONE
-        sta     $DE00
+        sta     $DE00           ; l'ESP32 rilascia /EXROM e manda LOADER_GO
 WaitGo:
         lda     $DF00
         bpl     WaitGo
@@ -130,18 +161,35 @@ WaitGo:
         bne     WaitGo
         lda     #LOADER_GOACK
         sta     $DE00
-        pla                     ; entry hi (pushato per ultimo)
-        sta     $FC
-        pla                     ; entry lo
-        sta     $FB
         cli                     ; il crt0 cc65 non fa cli: senza IRQ muoiono
         jmp     ($FB)           ; il timer (clock()) e la tastiera (cgetc)
+TailNmi:
+        rti
+TailEnd:
+
+; Indirizzo di TailNmi una volta copiato a $C000: le etichette dentro la
+; coda assemblano agli indirizzi EPROM, qui servono rilocati in RAM.
+TailNmiRam = $C000 + TailNmi - TailCode
+
+; Il byte viaggia come DUE nibble, ciascuno con bit 7 = 1 (il bit 7 e'
+; solo il flag "pronto" del polling D7: non puo' anche portare dati,
+; verrebbe perso con l'and #$0F). Ogni nibble viene ackato su $DE00.
+RxNib:
+        lda     $DF00
+        bpl     RxNib
+        sta     $DE00           ; ack: l'ESP32 puo' preparare il prossimo nibble
+        and     #$0F
+        rts
 
 RxByte:
-        lda     $DF00
-        bpl     RxByte
-        and     #$7F
-        sta     $DE00           ; ack: l'ESP32 puo' preparare il prossimo byte
+        jsr     RxNib
+        asl
+        asl
+        asl
+        asl
+        sta     $FA             ; nibble alto
+        jsr     RxNib
+        ora     $FA             ; + nibble basso
         rts
 
 NmiRti:
