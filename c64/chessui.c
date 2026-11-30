@@ -98,8 +98,8 @@ static const unsigned char promoType[4] = { KNIGHT, BISHOP, ROOK, QUEEN };
 #define VAL_ROW    4
 #define DEPTH_ROW  5
 #define CHECK_ROW  7
-#define TIME_YOU_ROW 9
-#define TIME_AI_ROW  10
+#define TIME_YOU_ROW 2
+#define TIME_AI_ROW  3              /* timer subito sotto titolo e mossa AI */
 #define HIST_HEAD    11
 #define HIST_ROW     12
 #define HIST_ROWS    7
@@ -551,6 +551,13 @@ static const unsigned char cursorArrow[8] = {
     0x40, 0x60, 0x70, 0x78, 0x78, 0x70, 0x60, 0x40
 };
 
+/* freccia del marcatore di scacco: sostituisce il glifo '+' (mai usato
+ * altrove nei testi: il '+' di scacco segue la mossa dell'AI e compare
+ * nelle soluzioni degli esercizi) */
+static const unsigned char checkArrow[8] = {
+    0x02, 0x06, 0x0E, 0x1E, 0x1E, 0x0E, 0x06, 0x02
+};
+
 static void install_charset(void)
 {
     u8 t, cell, i, c;
@@ -566,6 +573,10 @@ static void install_charset(void)
     /* cursore dei menu: freccia al posto del glyph '<' (mai usato) */
     for (i = 0; i < 8; i++)
         POKE((u16)(CHR_BASE + CURSOR_CHR * 8 + i), cursorArrow[i]);
+
+    /* marcatore di scacco: freccia al posto del glifo '+' */
+    for (i = 0; i < 8; i++)
+        POKE((u16)(CHR_BASE + 0x2B * 8 + i), checkArrow[i]);
 
     /* blocco solido al glyph 0xE0: case vuote (tutti i bit a 1 =
      * colore casa dal color RAM) */
@@ -1281,6 +1292,11 @@ static u8 menu_nav(u8 nItems, const u8 *ys, u8 *sel, menu_draw_t draw)
         } else {
             e = joy_poll();
             if (!e) continue;
+            if (e & (JB_LEFT | JB_RIGHT)) {
+                /* cambio pagina: attende il rilascio del joystick, altrimenti
+                 * l'auto-repeat fa saltare piu' pagine con una sola pressa */
+                while (joy_read_raw() & (JB_LEFT | JB_RIGHT)) ;
+            }
         }
 
         if (e & JB_FIRE)  { *sel = cur; return MENU_SEL; }
