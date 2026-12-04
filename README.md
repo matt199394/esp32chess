@@ -288,6 +288,16 @@ boota il BASIC e la UI si carica dal disco dell'SD2IEC
 Comunicazione `$DE00`/`$DF00`+NMI identica: utile per discriminare problemi
 di boot/stub dai reset spontanei del C64 (vedi `docs/BUGS.md`, sessione 20).
 
+```bash
+arduino-cli compile --fqbn esp32:esp32:mhetesp32minikit \
+  --build-property "build.extra_flags=-DUSE_C64_BUS -DUI_FROM_SD" esp32
+arduino-cli upload  -p /dev/ttyACM0 --fqbn esp32:esp32:mhetesp32minikit esp32
+```
+
+In questa variante lo stub e la EEPROM non servono (l'EPROM puo' restare
+anche vuota): il C64 parte in BASIC, la cartuccia deve restare inserita
+solo per il bus `$DE00`/`$DF00`, `/NMI` e il reset pilotato.
+
 ### ESP32 (motore via seriale, per test)
 
 ```bash
