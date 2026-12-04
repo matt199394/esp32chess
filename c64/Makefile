@@ -10,7 +10,9 @@ CA65 = ca65
 LD65 = ld65
 # __HIMEM__=0xB000: BSS e stack C confinati sotto il charset ($B000-$B7FF);
 # charset $B000, schermo $B800 in banca VIC 2, stack C $A000-$AFFF.
-CFLAGS = -t c64 -Oirs -m chessui.map -Wl -D,__STACKSIZE__=0x1000 -Wl -D,__HIMEM__=0xB000
+# Senza -Oi: l'inline aggressivo gonfia il CODE della UI di ~1,8 KB e
+# spinge la BSS fuori dalla finestra $8400-$9FFF (come in chess-alphabeta).
+CFLAGS = -t c64 -Ors -m chessui.map -Wl -D,__STACKSIZE__=0x1000 -Wl -D,__HIMEM__=0xB000
 
 all: chessui.prg
 

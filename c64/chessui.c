@@ -233,7 +233,13 @@ static u8  jHz;                     /* jiffy al secondo (50 PAL, 60 NTSC) */
 
 /* snapshot per la mossa del giocatore: visibile subito, ripristinata
  * se l'ESP32 la dichiara illegale */
-static u8 snapBoard[128];
+/* snapshot MIRATO della mossa in corso: le case che ui_apply_move puo'
+ * toccare sono al massimo 4 (from/to + le due di arrocco, o from/to +
+ * la presa en passant): 8 byte al posto dei 128 di tutta la board */
+static u8 snapSq[4];
+static u8 snapPc[4];
+static u8 snapN;               /* case catturate dallo snapshot */
+static u8 move_touched(u16 m, u8 *out);   /* definita a do_undo */
 static s8 snapLep;
 static u8 snapSide, snapH1, snapH2;
 
@@ -855,7 +861,8 @@ static u8 square_color(u8 sq)
         if (sq == joyCursor) return COLOR_CYAN;
     }
     if (mcMode) return (u8)(((rank + file) & 1) ? MC_SQ_LIGHT : MC_SQ_DARK);
-    return (u8)(((rank + file) & 1) ? COLOR_GRAY3 : COLOR_BLUE);
+    /* come CHESS 2026: case scure grigio scuro, non blu */
+    return (u8)(((rank + file) & 1) ? COLOR_GRAY3 : COLOR_GRAY1);
 }
 
 /* disegna una casa 3x3: sfondo colorato (glyph 0xE0) e pezzo "scavato" */
@@ -889,8 +896,6 @@ static void draw_board(void)
 
     scr_clear();
     scr_puts(0, 0, "ESP32CHESS", COL_TITLE);
-    scr_puts(11, 0, "V25", COL_HINT);  /* marcatore build: se non appare,
-                                            sulla C64 gira un .prg vecchio */
 
     if (!emptyBoard)
         for (f = 0; f < 8; f++)
@@ -1300,9 +1305,11 @@ static void show_history(void)
 /* mossa del giocatore visibile subito                                 */
 /* ================================================================== */
 
-static void snap_save(void)
+static void snap_save(u16 m)
 {
-    memcpy(snapBoard, lboard, sizeof(lboard));
+    u8 i;
+    snapN = move_touched(m, snapSq);
+    for (i = 0; i < snapN; i++) snapPc[i] = lboard[snapSq[i]];
     snapLep = lep;
     snapSide = lside;
     snapH1 = h1;
@@ -1311,7 +1318,8 @@ static void snap_save(void)
 
 static void snap_restore(void)
 {
-    memcpy(lboard, snapBoard, sizeof(lboard));
+    u8 i;
+    for (i = 0; i < snapN; i++) lboard[snapSq[i]] = snapPc[i];
     lep = snapLep;
     lside = snapSide;
     h1 = snapH1;
@@ -1854,7 +1862,7 @@ static unsigned char read_over_tail(unsigned char *reason, unsigned char *winner
  * principale. Il chiamante sa che dopo show_game_over si torna al menu. */
 static void show_game_over(u8 reason, u8 winner) {
     static const char *rtxt[5] = {
-        "SCACCO MATTO", "STALLO", "75 MOSSE", "RIPETIZIONE", "MATERIALE"
+        "SCACCO MATTO", "STALLO", "150 MOSSE", "RIPETIZIONE", "MATERIALE"
     };
     char c;
 
@@ -2055,25 +2063,76 @@ static unsigned char recover_link(void) {
     return 0;
 }
 
+/* Case toccate da una semimossa RITRATTA, per il ridisegno selettivo.
+ * La board deve essere nello stato PRECEDENTE alla mossa (decodifica
+ * arrocco/en passant); per la mossa dell'AI vale anche la board
+ * precedente alla mossa umana che l'ha seguita: le case di re e torri
+ * dell'AI non cambiano per una mossa dell'umano (salvo cattura,
+ * incompatibile con l'arrocco che l'AI giocerebbe dopo). Riempie out e
+ * ritorna quante case aggiunte (max 4). */
+static u8 move_touched(u16 m, u8 *out)
+{
+    u8 from = M_FROM(m), to = M_TO(m);
+    u8 p = lboard[from], t = PT(p), pc = PC(p);
+    u8 rn = 0;
+
+    out[rn++] = from;
+    out[rn++] = to;
+    if (t == KING && ((u8)(to - from) == 2 || (u8)(from - to) == 2)) {
+        if (to > from) { out[rn++] = (u8)(to + 1); out[rn++] = (u8)(to - 1); }
+        else           { out[rn++] = (u8)(to - 2); out[rn++] = (u8)(to + 1); }
+    } else if (t == KING && PT(lboard[to]) == ROOK && PC(lboard[to]) == pc) {
+        u8 wing = (u8)((to & 7) > (from & 7));
+        out[rn++] = to;                               /* casa torre */
+        out[rn++] = (u8)((from & 0x70) | (wing ? 5 : 3));
+        out[rn++] = (u8)((from & 0x70) | (wing ? 6 : 2));
+    } else if (t == PAWN && lboard[to] == EMPTY && (to & 7) != (from & 7)) {
+        out[rn++] = (u8)(to + (pc == WHITE ? -16 : 16));      /* ep */
+    }
+    return rn;
+}
+
 /* Ritorna 0 ok, 1 se il collegamento e' morto (game_loop torna al menu). */
 static unsigned char do_undo(void) {
+    u16 mAI, mHu;
+    u8 redraw[12];
+    u8 rn = 0, i;
+    u8 prevH1 = h1, prevH2 = h2;
+
     if (histN < 2) {
         put_msg("NIENTE UNDO", COLOR_LIGHTRED);
         sfx_error();
         return 0;
     }
+    /* ultime due semimosse (l'undo le annulla entrambe): mAI = risposta
+     * dell'AI, mHu = mossa dell'umano che l'ha preceduta */
+    mAI = hist_last();
+    mHu = hist[(u16)((histN - 2) % HIST_SAN_N)];
+
     if (comm_tx_byte(CMD_UNDO) != 0)
         return recover_link() ? 0 : 1;
     (void)wait_ack();
 
     /* la board ricostruita e' quella vera dell'ESP32: chiede lo storico e
-     * riapplica le semimosse in streaming (niente replay locale) */
+     * riapplica le semimosse in streaming (niente replay locale). La board
+     * ricostruita e' lo stato PRECEDENTE a mHu, ed e' anche precedente a
+     * mAI per le case di re/torri/pedone dell'AI: la decodifica vale per
+     * entrambe (v. move_touched) */
     if (comm_tx_byte(CMD_GET_HIST) != 0)
         return recover_link() ? 0 : 1;
     if (!hist_recv())
         return recover_link() ? 0 : 1;
 
-    draw_board();
+    rn += move_touched(mAI, redraw + rn);
+    rn += move_touched(mHu, redraw + rn);
+    /* evidenziazioni: vecchie (ultimi due pezzi mossi) e nuove (l'ultima
+     * mossa rimasta in storia); draw_square usa lo stato corrente di
+     * h1/h2/joyFrom/joyCursor */
+    for (i = 0; i < rn; i++) draw_square(redraw[i]);
+    paint_sq(prevH1);
+    paint_sq(prevH2);
+    paint_sq(h1);
+    paint_sq(h2);
     show_history();
     show_status();
     show_timers();
@@ -2143,50 +2202,28 @@ static u8 ask_fame(void)
     }
 }
 
-/* nome della partita sotto il titolo: due righe (MOVE_ROW e la
- * successiva), 13 caratteri per riga; si spezza su '-' o ' ' solo se
- * entrambe le meta' entrano, altrimenti taglio secco a 13 (nessun nome
- * viene troncato fino a 26 caratteri) */
+/* nome della partita sotto il titolo -> NOMI DEI GIOCATORI: bianco sulla
+ * riga sotto "ESP32CHESS" (MOVE_ROW), nero sull'ultima riga del pannello
+ * (OVER_KEY_ROW). L'etichetta e' "BIANCO-NERO anno game": il bianco e'
+ * fino al primo '-', il nero dal '-' fino allo spazio (anno/game fuori). */
 static void fame_show_name(u8 idx)
 {
-    char l1[14], l2[14];
+    char w[14], b[14];
     const char *s = fameLabel[idx];
-    u8 len = 0, i, bi, bscore;
+    u8 i = 0, j;
 
-    while (s[len]) len++;
     scr_blank(0, MOVE_ROW, PANEL_W, COLOR_BLACK);
-    scr_blank(0, (u8)(MOVE_ROW + 1), PANEL_W, COLOR_BLACK);
+    scr_blank(0, OVER_KEY_ROW, PANEL_W, COLOR_BLACK);
 
-    if (len <= 13) {
-        scr_puts(0, MOVE_ROW, s, COL_TITLE);
-        return;
-    }
+    while (s[i] && s[i] != '-' && i < 13) { w[i] = s[i]; i++; }
+    w[i] = 0;
+    scr_puts(0, MOVE_ROW, w, COL_TITLE);
 
-    bi = 0xFF;
-    bscore = 0xFF;
-    for (i = 0; i < 13; i++) {
-        u8 a, b, sc;
-        if (s[i] != '-' && s[i] != ' ') continue;
-        b = (u8)(len - i - 1);
-        if (b > 13) continue;
-        a = (u8)(i + 1);
-        sc = (u8)(a > b ? a - b : b - a);
-        if (sc < bscore) { bscore = sc; bi = i; }
-    }
-    if (bi != 0xFF) {
-        u8 n1 = (u8)(bi + 1);
-        for (i = 0; i < n1; i++) l1[i] = s[i];
-        l1[n1] = 0;
-        for (i = 0; i < 13 && s[bi + 1 + i]; i++) l2[i] = s[bi + 1 + i];
-        l2[i] = 0;
-    } else {
-        for (i = 0; i < 13; i++) l1[i] = s[i];
-        l1[13] = 0;
-        for (i = 0; i < 13 && s[13 + i]; i++) l2[i] = s[13 + i];
-        l2[i] = 0;
-    }
-    scr_puts(0, MOVE_ROW, l1, COL_TITLE);
-    scr_puts(0, (u8)(MOVE_ROW + 1), l2, COL_TITLE);
+    if (s[i] == '-') i++;
+    while (s[i] == ' ') i++;
+    for (j = 0; s[i] && s[i] != ' ' && j < 13; i++) b[j++] = s[i];
+    b[j] = 0;
+    scr_puts(0, OVER_KEY_ROW, b, COL_TITLE);
 }
 
 /* evento nel replay: 1 = avanti (joystick destra / CRSR), 2 = indietro
@@ -2626,6 +2663,35 @@ static void ai_vs_ai_game(void)
     aia_loop();
 }
 
+/* partita AI VS AI da posizione 960: il layout in start960 (generato dal
+ * menu) va caricato sul motore con 960_LOAD, che NON va seguito da
+ * NEW_GAME (ripartirebbe dallo standard): load_960 azzera gia' lato e
+ * halfmove e setup_castling riparte dalle case di re e torri del layout.
+ * Il flusso e' quello di ai_vs_ai_game ma senza CMD_NEW_GAME. */
+static void ai_vs_ai_960_game(void)
+{
+    u8 i;
+
+    aiVsAi = 1;
+    exActive = 0xFF;
+    customActive = 0;
+    flip = 0;
+
+    aia_setup_local();      /* new_board_local() installa start960 */
+    drain_link();
+    if (comm_tx_byte(CMD_SET_COLOR) != 0 || comm_tx_byte(2) != 0 ||
+        comm_tx_byte(CMD_SET_LEVEL) != 0 || comm_tx_byte(ai1Level) != 0 ||
+        comm_tx_byte(CMD_960_LOAD) != 0) {
+        link_error(); return;
+    }
+    (void)wait_ack();
+    (void)wait_ack();
+    for (i = 0; i < 8; i++)
+        if (comm_tx_byte(start960[i]) != 0) { link_error(); return; }
+    (void)wait_ack();
+    aia_loop();
+}
+
 /* ================================================================== */
 /* CUSTOM: editor di posizione (da CHESS 2026)                          */
 /* ================================================================== */
@@ -2799,7 +2865,7 @@ static u8 game_loop(void) {
         }
 
         san_of_move(m, pendSan);      /* board PRIMA della mossa */
-        snap_save();
+        snap_save(m);
         ui_apply_move(m);          /* mossa del giocatore visibile subito */
         comm_rx_flush();
         if (send_move(m) != 0) {   /* l'ESP32 non ha confermato: resync */
@@ -2918,6 +2984,30 @@ static u8 ask_color(void)
     return sel;
 }
 
+/* colore per gli scacchi 960: come ask_color piu' la voce AI VS AI
+ * (0 bianco, 1 nero, 2 = AI vs AI) */
+static void c9_draw(u8 i, u8 selected)
+{
+    static const char * const c9[3] = { "BIANCO", "NERO", "AI VS AI" };
+
+    menu_item((u8)(12 + i), selected, c9[i],
+              selected ? COLOR_YELLOW : COLOR_WHITE);
+}
+
+static u8 ask_color960(void)
+{
+    static const u8 ys[3] = { 12, 13, 14 };
+    u8 sel = 0, i;
+
+    menu_clear();                    /* via il menu principale: prima del
+                                      * clear il sottomenu si sovrapponeva */
+    scr_puts(0, 10, "COLORE", COL_TITLE);
+    for (i = 0; i < 3; i++)
+        c9_draw(i, 0);
+    while (menu_nav(3, ys, &sel, c9_draw) != MENU_SEL) {}
+    return sel;
+}
+
 /* menu principale nel pannello (max 13 colonne): 8 voci; la voce dello
  * stile pezzi mostra lo stato corrente (HIRES/MULTICOLOR) */
 static void main_draw(u8 i, u8 selected)
@@ -3002,10 +3092,22 @@ int main(void)
         }
 
         if (choice == 2) {                     /* scacchi 960 */
-            level = ask_level();
-            humanColor = ask_color();
+            u8 col = ask_color960();
             exActive = 0xFF;
             gen_960();
+            if (col == 2) {                    /* AI vs AI sul 960 */
+                u8 l1 = ask_level_t("LIVELLO AI1");
+                if (l1 == 0xFF) continue;
+                ai1Level = l1;
+                l1 = ask_level_t("LIVELLO AI2");
+                if (l1 == 0xFF) continue;
+                ai2Level = l1;
+                ai_vs_ai_960_game();
+                exActive = 0xFF;
+                continue;                      /* game over, Q o link */
+            }
+            level = ask_level();
+            humanColor = col;
             flip = (humanColor == BLACK) ? 1 : 0;
             rc = start_960_game();
             if (rc == 2) { exActive = 0xFF; continue; }  /* link morto: menu */

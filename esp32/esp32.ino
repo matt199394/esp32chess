@@ -365,43 +365,68 @@ static uint8_t gameOverReason(void) {
 
 /* ricerca CIECA alle patte automatiche (blindDraws): oltre 100 halfmove
  * la ricerca normale restituisce 0 in ogni nodo e non puo' mai "vedere"
- * un matto. depth 8 = matto fino a 4 mosse; niente deadline (il probe
+ * un matto. depth 10 = matto fino a 5 mosse; niente deadline (il probe
  * erediterebbe il limite di livello e verrebbe troncato prima di vedere
- * il matto) e nodeLimit a 2M per limitare il caso peggiore; gira solo
- * quando le patte automatiche stanno per chiudere la partita. Ritorna la
- * mossa (o MOVE_NONE) e in *outScore il punteggio cieco. */
+ * il matto) e nodeLimit 4M per limitare il caso peggiore; gira solo
+ * quando le patte automatiche stanno per chiudere la partita. Il taglio
+ * ripetizione resta attivo (vedi search in chess.c): chi vince evita le
+ * ripetizioni e progredisce verso il matto invece di spazzare. Ritorna
+ * la mossa (o MOVE_NONE) e in *outScore il punteggio cieco. */
 static u16 blind_think(s16 *outScore) {
   u16 m;
   u8 svSec = thinkSeconds;
   blindDraws = 1;
   thinkSeconds = 0;
-  m = think(8, 2000000, outScore);
+  m = think(10, 4000000, outScore);
   thinkSeconds = svSec;
   blindDraws = 0;
   return m;
 }
 
-static uint8_t mate_in_horizon(void) {
-  s16 s = 0;
-  u16 m = blind_think(&s);
-  return (uint8_t)(m != MOVE_NONE &&
-                   (s >= (s16)(EVAL_MATE - 200) ||
-                    s <= (s16)(-(EVAL_MATE - 200))));
-}
+/* Vantaggio che giustifica di continuare a giocare quando le patte
+ * automatiche sono pendenti: un pezzo pieno o piu'. I finali tecnici
+ * hanno matti a 20-30 ply (fuori portata a qualunque profondita'
+ * conveniente: vedi bench KRK), quindi l'attacco non si puo' lasciare
+ * all'orizzonte della ricerca cieca: un vantaggio materiale netto sta
+ * producendo una vittoria, non una patta morta. La tripla ripetizione
+ * resta il terminatore quando il "vantaggio" non produce progressi. */
+#define BLIND_WIN_CP 300
+
+/* Le patte AUTOMATICHE (ripetizione tripla; limite di tempo senza
+ * progressi) chiudono quando i 150 halfmove della regola dei 75 mosse
+ * FIDE sono DOPPIATI: un attacco di matto con sacrificio ha valutazione
+ * negativa e matto oltre l'orizzonte della ricerca cieca, quindi senza
+ * il rinvio la partita chiudeva con "75 MOSSE" a meta' manovra (bug
+ * visto in AI vs AI). La tripla ripetizione chiude comunque presto le
+ * posizioni morte: il difensore la forza subito. */
+#define AUTO_DRAW_HM 300
 
 /* mateInHorizon: un matto e' nel proprio orizzonte (|score| >=
  * EVAL_MATE-200, in entrambe le direzioni). Le patte AUTOMATICHE
- * (75 halfmove, ripetizione tripla) non chiudono in quel caso: un attacco
+ * (ripetizione tripla, limite di tempo ad AUTO_DRAW_HM) non chiudono in
+ * quel caso: un attacco
  * di matto in corso arriva fino al matto ("SCACCO MATTO") invece di finire
  * con "75 MOSSE PATTA" a meta' manovra. Chiudono comunque la partita
  * matto/stallo/materiale insufficiente; le patte RECLAMABILI (50 halfmove)
- * restano una segnalazione (F_DRAW50). */
+ * restano una segnalazione (F_DRAW50). Con mateInHorizon = 0 il verdetto
+ * cieco (matto in vista E vantaggio netto) viene calcolato qui con una
+ * sola ricerca. */
 static uint8_t gameOverReasonM(uint8_t mateInHorizon) {
   if (!has_legal_moves())
     return in_check() ? OVER_MATE : OVER_STALEMATE;
-  if (halfmove >= 150 || repetition_count() >= 2) {
-    if (mateInHorizon || mate_in_one() || mate_in_horizon()) return 0;
-    if (halfmove >= 150)  return OVER_50MOVE;      /* regola dei 75 */
+  if (halfmove >= AUTO_DRAW_HM || repetition_count() >= 2) {
+    if (!mateInHorizon) {
+      s16 bs = 0;
+      u16 bm = blind_think(&bs);
+      mateInHorizon = (uint8_t)(bm != MOVE_NONE &&
+                       (bs >= (s16)(EVAL_MATE - 200) ||
+                        bs <= (s16)(-(EVAL_MATE - 200))));
+      if (!mateInHorizon && repetition_count() < 2 &&
+          (bs >= (s16)BLIND_WIN_CP || bs <= (s16)-BLIND_WIN_CP))
+        return 0;              /* vantaggio netto: l'attacco continua */
+    }
+    if (mateInHorizon || mate_in_one()) return 0;
+    if (halfmove >= AUTO_DRAW_HM) return OVER_50MOVE;  /* limite di tempo */
     return OVER_REPETITION;                        /* 3a volta: patta */
   }
   if (insufficient_material()) return OVER_MATERIAL;
@@ -459,23 +484,38 @@ static void sendBestMove(void) {
   quiesceMax   = 4;
   thinkSeconds = levelSeconds(level);
 
-  /* Le patte AUTOMATICHE (75 halfmove, tripla ripetizione) sono pendenti:
-   * la ricerca normale (troncata dal limite di livello) non vede i matti
-   * e muove una mossa neutra, cosi' l'attacco di matto muore e la partita
-   * finisce con "75 MOSSE PATTA" anche a matto in arrivo. In questo stato
-   * si cerca invece con la ricerca cieca (depth 8, senza deadline): se
-   * vede un matto (per chi muove o contro) GIOCA la sua mossa, cosi' il
-   * matto atterra davvero; solo se non c'e' nessun matto nell'orizzonte
-   * la patta automatica chiude la partita (come il controllo a inizio
-   * turno di CHESS 2026). */
-  if (halfmove >= 150 || repetition_count() >= 2) {
+  /* Dalle 100 halfmove la ricerca normale e' muta (tutto valuta 0:
+   * `halfmove >= 100 -> return 0` in search) e giocherebbe mosse
+   * neutrali, sprecando il vantaggio e spaziando fino alla tripla. Da
+   * quella soglia la scelta della mossa passa alla ricerca cieca
+   * (depth 10, senza deadline, ripetizioni a punteggio 0): chi vince
+   * progredisce verso il matto, chi perde cerca la tripla. La CHIUSURA
+   * della partita resta regolata da AUTO_DRAW_HM/tripla (v.
+   * gameOverReasonM):
+   * - matto nell'orizzonte (per chi muove o contro): GIOCA la sua mossa,
+   *   cosi' il matto atterra davvero;
+   * - vantaggio netto senza tripla: continua a giocare (i finali tecnici
+   *   hanno matti oltre qualunque orizzonte; la tripla chiude se il
+   *   "vantaggio" non produce progressi);
+   * - altrimenti la patta automatica chiude la partita (come il controllo
+   *   a inizio turno di CHESS 2026). */
+  if (halfmove >= 100 || repetition_count() >= 2) {
     s16 bs = 0;
     u16 bb = blind_think(&bs);
+    u8 mateSeen, winning;
     DBG("BEST: patte pendenti, blind think=0x%04X score=%d\n",
         (unsigned)bb, (int)bs);
-    if (bb == MOVE_NONE ||
-        (bs < (s16)(EVAL_MATE - 200) && bs > (s16)(-(EVAL_MATE - 200)))) {
-      sendGameOver(gameOverReasonM(0));  /* niente matto: patta */
+    mateSeen = (uint8_t)(bb != MOVE_NONE &&
+                 (bs >= (s16)(EVAL_MATE - 200) ||
+                  bs <= (s16)(-(EVAL_MATE - 200))));
+    winning  = (uint8_t)(bb != MOVE_NONE && repetition_count() < 2 &&
+                 (bs >= (s16)BLIND_WIN_CP || bs <= (s16)-BLIND_WIN_CP));
+    if (!mateSeen && !winning) {
+      /* Niente matto nell'orizzonte ne' vantaggio netto: patta automatica
+       * (limite di tempo o tripla gia' pendenti). La ricerca cieca avrebbe
+       * visto sia un matto in 1 sia qualunque matto entro 5 mosse:
+       * chiudere qui non puo' tagliare un attacco in corso. */
+      sendGameOver((halfmove >= AUTO_DRAW_HM) ? OVER_50MOVE : OVER_REPETITION);
       return;
     }
     commit_move(bb);

@@ -77,21 +77,24 @@ const uint8_t chessuiPrg[CHESSUI_N] PROGMEM = {{
     with open(HDR, "w") as f:
         f.write(hdr)
 
+    # Il formato .crt e' BIG-ENDIAN in tutti i campi numerici (verificato su
+    # un .crt accettato da VICE: lunghezza header 00 00 00 40, versione 01 00,
+    # lunghezza pacchetto CHIP 00 00 20 10, load address 80 00, size 20 00).
     crt_name = b"ESP32CHESS BOOT".ljust(32, b"\0")
     crt = bytearray()
     crt += b"C64 CARTRIDGE   "
-    crt += struct.pack("<I", 0x40)                  # lunghezza header
-    crt += struct.pack("<H", 0x0100)                # versione
-    crt += struct.pack("<H", 0x0000)                # tipo: normal cartridge
+    crt += struct.pack(">I", 0x40)                  # lunghezza header
+    crt += struct.pack(">H", 0x0100)                # versione
+    crt += struct.pack(">H", 0x0000)                # tipo: normal cartridge
     crt += bytes([0x00, 0x01])                      # /EXROM basso, /GAME alto
     crt += bytes(6)                                 # subtype + riservato (0x1A-0x1F)
     crt += crt_name
     crt += b"CHIP"
-    crt += struct.pack("<I", 0x10 + STUB_SIZE)      # lunghezza pacchetto
-    crt += struct.pack("<H", 0x0000)                # ROM
-    crt += struct.pack("<H", 0x0000)                # bank
-    crt += struct.pack("<H", 0x8000)                # load address
-    crt += struct.pack("<H", STUB_SIZE)             # size
+    crt += struct.pack(">I", 0x10 + STUB_SIZE)      # lunghezza pacchetto
+    crt += struct.pack(">H", 0x0000)                # ROM
+    crt += struct.pack(">H", 0x0000)                # bank
+    crt += struct.pack(">H", 0x8000)                # load address
+    crt += struct.pack(">H", STUB_SIZE)             # size
     crt += stub
     with open(CRT, "wb") as f:
         f.write(crt)

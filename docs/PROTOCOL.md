@@ -198,13 +198,21 @@ bit 14..15 promozione: 0=N, 1=B, 2=R, 3=Q
 
 Chiudono la partita le patte **automatiche**; `reason`: 0 lista semimosse
 esaurita (replay delle famose: risultato storico, non un matto), 1 matto,
-2 stallo, 3 regola dei 75 halfmove, 4 ripetizione tripla, 5 materiale
+2 stallo, 3 limite di tempo (300 halfmove = 150 mosse), 4 ripetizione
+tripla, 5 materiale
 insufficiente. La patta reclamabile (50 halfmove) NON chiude la partita:
 arriva come flag `F_DRAW50` e la UI la mostra come avviso. Un matto in
 corso prevale sulle patte automatiche (75 halfmove e ripetizione): se la
 ricerca vede un matto nel proprio orizzonte (mate in 1, oppure matto
-fino a 3 mosse rilevato da una ricerca dedicata cieca alle patte
-automatiche), la partita continua finché il matto non viene dato.
+fino a 5 mosse rilevato da una ricerca dedicata cieca alle patte
+automatiche), la partita continua finché il matto non viene dato. Lo
+stesso vale con un vantaggio materiale netto (un pezzo o più) senza
+posizione ripetuta: i finali tecnici hanno matti oltre qualunque
+orizzonte di ricerca, quindi l'attacco continua finché o atterra il
+matto o la tripla ripetizione (che resta il terminatore) chiude la
+partita. Nella ricerca cieca la ripetizione vale 0 anche per chi vince:
+senza, il lato in vantaggio spazza avanti e indietro e la partita muore
+sulla tripla a metà manovra.
 `winner`: 0 bianco, 1 nero, `0xFF` = patta.
 
 ## Replay delle partite famose
@@ -260,6 +268,19 @@ la casa, T cambia il lato al tratto, S avvia contro l'AI, A avvia AI vs AI):
 La posizione di partenza custom vive nella RAM dell'ESP32 (`customBoard`):
 `UNDO` e resync la ricaricano (la memoria dell'ESP32 tiene quello che il
 C64 non puo'). Viene azzerata da `NEW_GAME` e `QUIT`.
+
+## AI vs AI sugli scacchi 960
+
+Nel menu SCACCHI 960 la scelta del colore ha la terza voce "AI VS AI":
+
+1. il C64 manda `SET_COLOR 2`, `SET_LEVEL` (livello AI1), `960_LOAD` +
+   8 byte del layout generato dal menu; nessun `NEW_GAME` dopo il
+   `960_LOAD` (ripartirebbe dallo standard: `load_960` azzera già lato,
+   halfmove e storico e imposta i diritti di arrocco sulle case del
+   layout);
+2. da qui il flusso è identico all'AI vs AI standard: `SET_LEVEL`
+   (livello del lato al tratto) + `GO` alternati fino alla fine partita
+   o a Q.
 
 ## Esercizi
 

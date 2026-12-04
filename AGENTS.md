@@ -200,6 +200,28 @@ tools/vice_test_timeout.py  esegue test_timeout.prg in x64sc, controlla il bordo
    (`_comm_rx_ovf` in `comm.s`: `comm_rx_byte`/`comm_rx_poll` ritornano
    -1 e si resincronizza) invece di scartare byte in silenzio e
    sfasare il protocollo.
+15. **Patte automatiche vs matto in corso (fix "75 mosse patta")**: DALLE
+   100 halfmove (dove la ricerca normale diventa muta: tutto valuta 0)
+   la scelta della mossa passa alla ricerca cieca (`blind_think`, depth
+   10/4M nodi, senza deadline) che MANTIENE il taglio ripetizione a
+   punteggio 0 e disabilita solo il taglio delle 100 halfmove
+   (`search` in `chess.c`): chi vince evita le ripetizioni e progredisce
+   verso il matto, chi perde le cerca. Il matto in orizzonte O un
+   vantaggio netto (≥ 300 cp, `BLIND_WIN_CP`) senza posizione ripetuta
+   impediscono la chiusura automatica; la CHIUSURA (patte automatiche)
+   scatta a `AUTO_DRAW_HM`=300 halfmove o alla tripla: `halfmove` è
+   passato a u16 (con u8 la soglia 300 non era raggiungibile, wrap a
+   255) e `repetition_count()` usa un indice u16. La tripla resta il
+   terminatore delle posizioni morte (il difensore la forza subito).
+   La UI mostra reason 3 come "150 MOSSE". Validato su host: KRK (anche
+   partendo da halfmove=250) termina con SCACCO MATTO, patta morta
+   chiude in poche semimosse con RIPETIZIONE; perft standard 1-5 e 960
+   NNRKBBQR invariati dopo il cambio tipo di halfmove/Undo.
+16. **AI vs AI anche sugli scacchi 960**: la voce COLORE del menu
+   SCACCHI 960 ha la terza opzione "AI VS AI" (`ask_color960`): livelli
+   AI1/AI2, poi `SET_COLOR 2` + `SET_LEVEL` + `960_LOAD` SENZA
+   `NEW_GAME` (ripartirebbe dallo standard; `load_960` azzera già
+   lato/halfmove/storico), poi il flusso `aia_loop` standard.
 
 ## Insidie già pagate (non reintrodurle)
 

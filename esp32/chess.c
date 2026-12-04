@@ -17,7 +17,7 @@ u8  board[128];
 u8  side;
 u8  castle;
 s8  epSq;
-u8  halfmove;
+u16 halfmove;
 u8  kingSq[2];
 u16 posKey;
 u16 gamePly;
@@ -36,7 +36,7 @@ typedef struct {
     u8  moved;
     u8  castle;
     s8  ep;
-    u8  halfmove;
+    u16 halfmove;
     u8  rookFrom;
     u8  rookTo;
     u8  kingTo;        /* arrocco: casa finale del re (960) */
@@ -1195,7 +1195,8 @@ s16 evaluate(void)
 
 u8 repetition_count(void)
 {
-    u8 i, cnt = 0;
+    u16 i;                    /* u16: lim puo' superare 255 (halfmove e' u16) */
+    u8  cnt = 0;
     u16 base = (u16)((u16)gamePly + (u16)histPly);
     u16 lim = halfmove;
 
@@ -1447,8 +1448,14 @@ static s16 search(s8 depth, s16 alpha, s16 beta, u8 ply)
     if (ply >= (u8)(MAXPLY - 1)) return evaluate();
     if (!blindDraws) {
         if (halfmove >= 100) return 0;
-        if (halfmove >= 8 && repetition_count()) return 0;
     }
+    /* il taglio ripetizione resta attivo ANCHE in ricerca cieca: senza,
+     * chi ha un vantaggio netto spazza avanti e indietro (le ripetizioni
+     * valgono quanto il vantaggio) e la partita chiude su tripla/75
+     * mentre il matto tecnico era a portata di mano; con il taglio, le
+     * posizioni ripetute valgono 0: chi vince le evita e progredisce
+     * verso il matto, chi perde le cerca e si salva con la patta */
+    if (halfmove >= 8 && repetition_count()) return 0;
     if (depth <= 0) return quiesce(alpha, beta, ply, 0);
 
     list = moveBuf[ply];
