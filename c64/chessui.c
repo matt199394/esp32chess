@@ -228,6 +228,8 @@ static u8 start960[8];
 #define SEG_AI     1
 static u32 plSec, aiSec;            /* secondi accumulati nei segmenti chiusi */
 static u8  segWho;                  /* SEG_PLAYER o SEG_AI */
+static u32 segT0;                   /* clock() all'apertura del segmento */
+static u8  jHz;                     /* jiffy al secondo (50 PAL, 60 NTSC) */
 
 /* snapshot per la mossa del giocatore: visibile subito, ripristinata
  * se l'ESP32 la dichiara illegale */
@@ -916,77 +918,51 @@ static void paint_sq(u8 sq)
 }
 
 /* ================================================================== */
-/* timer: TOD delle due CIA                                            */
+/* timer: cronometri a jiffy (come CHESS 2026)                         */
 /* ================================================================== */
 
-/* CIA1 TOD ($DC08-$DC0B) = cronometro YOU, CIA2 TOD ($DD08-$DD0B) = AI.
- * Il TOD gira a 50 Hz (PAL) e conta in BCD: decimi, secondi, minuti, ore
- * (bit 7 = PM). All'apertura di un segmento si azzera il TOD di chi e' al
- * tratto (con CRB bit 7 = 0 la scrittura imposta l'ora; scrivendo le ore
- * il conteggio parte) e alla chiusura si legge e accumula in secondi.
- * Lettura: le ore per prime (congelano i contatori), i decimi per ultimi
- * (li sbloccano). Il segmento in corso e' direttamente la lettura TOD:
- * l'azzeramento e' 0 (le ore a 0 si leggono come 12 AM, che con %12 vale
- * 0). Un segmento oltre le 24 ore riparte da zero: non e' un caso reale. */
-#define CIA1_TOD 0xDC08
-#define CIA2_TOD 0xDD08
-
-static u8 bcd2bin(u8 v)
+/* Cronometri basati sui jiffy del CIA1 (clock() di cc65: l'IRQ di CIA1
+ * Timer A conta a 50 Hz PAL / 60 Hz NTSC). I registri TOD restano fuori
+ * dal gioco: la loro semantica di avvio/stop e' delicata (scrivere le
+ * ORE ferma il conteggio, solo i DECIMI lo ripristinano: qui il timer
+ * restava congelato a zero) e il formato 12 ore rende ambigua la
+ * lettura dell'ora 0. Il flag KERNAL a $02A6 distingue PAL da NTSC.
+ * Il tempo di ciascun lato e' la somma dei segmenti chiusi + il
+ * segmento corrente. */
+static u32 seg_secs(u32 now)
 {
-    return (u8)((v >> 4) * 10 + (v & 0x0F));
-}
-
-static u32 tod_secs(u16 base)
-{
-    u8 h = PEEK((u16)(base + 3));   /* ore: congela i contatori */
-    u8 m = PEEK((u16)(base + 2));
-    u8 s = PEEK((u16)(base + 1));
-    u32 t;
-
-    (void)PEEK(base);               /* decimi: sblocca i contatori */
-    t = (u32)(bcd2bin((u8)(h & 0x3F)) % 12) * 3600UL
-      + (u32)bcd2bin(m) * 60UL + (u32)bcd2bin(s);
-    if (h & 0x80) t += 43200UL;
-    return t;
-}
-
-static void tod_start(u16 base)
-{
-    u16 crb = (u16)(base + 7);
-    POKE(crb, (u8)(PEEK(crb) & 0x7F));  /* bit 7 = 0: scrivere = impostare */
-    POKE(base, 0);                      /* decimi */
-    POKE((u16)(base + 1), 0);           /* secondi */
-    POKE((u16)(base + 2), 0);           /* minuti */
-    POKE((u16)(base + 3), 0);           /* ore: fa partire il conteggio */
+    return (now - segT0) / jHz;
 }
 
 static u32 player_secs(void)
 {
-    return plSec + (segWho == SEG_PLAYER ? tod_secs(CIA1_TOD) : 0UL);
+    return plSec + (segWho == SEG_PLAYER ? seg_secs((u32)clock()) : 0UL);
 }
 
 static u32 ai_secs(void)
 {
-    return aiSec + (segWho == SEG_AI ? tod_secs(CIA2_TOD) : 0UL);
+    return aiSec + (segWho == SEG_AI ? seg_secs((u32)clock()) : 0UL);
 }
 
 /* chiude il segmento corrente (se diverso) e apre quello di who */
 static void seg_open(u8 who)
 {
+    u32 now = (u32)clock();
+
     if (segWho == who) return;
-    if (segWho == SEG_PLAYER) plSec += tod_secs(CIA1_TOD);
-    else                      aiSec += tod_secs(CIA2_TOD);
+    if (segWho == SEG_PLAYER) plSec += seg_secs(now);
+    else                      aiSec += seg_secs(now);
     segWho = who;
-    tod_start(who == SEG_PLAYER ? CIA1_TOD : CIA2_TOD);
+    segT0 = now;
 }
 
 /* azzera entrambi i cronometri (nuova partita / replay / esercizio) */
 static void timers_reset(void)
 {
+    jHz = PEEK(0x02A6) ? 50 : 60;    /* flag PAL/NTSC del KERNAL */
     plSec = aiSec = 0;
     segWho = SEG_PLAYER;
-    tod_start(CIA1_TOD);
-    tod_start(CIA2_TOD);
+    segT0 = (u32)clock();
 }
 
 /* m:ss da secondi */
@@ -1063,6 +1039,7 @@ static void show_material(void)
     u8 colTop, colBot, ms, t, k, x, sq, p, n;
     s8 d;
     s16 bal;
+    unsigned int ab;
 
     memset(matRem, 0, sizeof matRem);
     matTot[0] = matTot[1] = 0;
@@ -1100,11 +1077,22 @@ static void show_material(void)
 
     /* saldo firmato dalla prospettiva della riga superiore (TU/AI1),
      * calcolato sul materiale totale (le promozioni contano): sempre col
-     * segno, es "bal +1" / "bal -3" (avanti l'inferiore) */
+     * segno. Formattato a mano con pad fisso: itoa non pulisce e le cifre
+     * residue del saldo precedente restavano a schermo ("-11" poi "3"
+     * diventava "3-1") */
     bal = (s16)(colTop == WHITE ? (s16)(matTot[0] - matTot[1])
                                 : (s16)(matTot[1] - matTot[0]));
-    scr_puts(0, MAT_BAL_ROW, "bal", COLOR_WHITE);
-    scr_snum(4, MAT_BAL_ROW, bal, COLOR_WHITE);
+    x = 0;
+    buf[x++] = 'b'; buf[x++] = 'a'; buf[x++] = 'l'; buf[x++] = ' ';
+    if (bal < 0)      { buf[x++] = '-'; ab = (unsigned int)(-bal); }
+    else if (bal > 0) { buf[x++] = '+'; ab = (unsigned int)bal; }
+    else                ab = 0;
+    if (ab >= 100) buf[x++] = (char)('0' + ab / 100);
+    if (ab >= 10)  buf[x++] = (char)('0' + (ab / 10) % 10);
+    buf[x++] = (char)('0' + ab % 10);
+    while (x < 9) buf[x++] = ' ';
+    buf[x] = 0;
+    scr_puts(0, MAT_BAL_ROW, buf, COLOR_WHITE);
 }
 
 static void show_status(void)

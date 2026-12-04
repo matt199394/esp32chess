@@ -363,20 +363,27 @@ static uint8_t gameOverReason(void) {
   return gameOverReasonM(0);
 }
 
-/* probe dei matti in orizzonte: riesegue una ricerca CIECA alle patte
- * automatiche (blindDraws). Serve perche' oltre 100 halfmove la ricerca
- * normale restituisce 0 in ogni nodo e non puo' mai "vedere" un matto:
- * senza questo probe il mateSeen dal punteggio sarebbe morto esattamente
- * nello scenario segnalato (AI vs AI lunga, matto in 2 + halfmove alto).
- * Si attiva solo quando le patte automatiche stanno per chiudere la
- * partita: costo trascurabile. depth 6 = matto fino a 3 mosse;
- * nodeLimit limita il caso peggiore. */
+/* ricerca CIECA alle patte automatiche (blindDraws): oltre 100 halfmove
+ * la ricerca normale restituisce 0 in ogni nodo e non puo' mai "vedere"
+ * un matto. depth 8 = matto fino a 4 mosse; niente deadline (il probe
+ * erediterebbe il limite di livello e verrebbe troncato prima di vedere
+ * il matto) e nodeLimit a 2M per limitare il caso peggiore; gira solo
+ * quando le patte automatiche stanno per chiudere la partita. Ritorna la
+ * mossa (o MOVE_NONE) e in *outScore il punteggio cieco. */
+static u16 blind_think(s16 *outScore) {
+  u16 m;
+  u8 svSec = thinkSeconds;
+  blindDraws = 1;
+  thinkSeconds = 0;
+  m = think(8, 2000000, outScore);
+  thinkSeconds = svSec;
+  blindDraws = 0;
+  return m;
+}
+
 static uint8_t mate_in_horizon(void) {
   s16 s = 0;
-  u16 m;
-  blindDraws = 1;
-  m = think(6, 400000, &s);
-  blindDraws = 0;
+  u16 m = blind_think(&s);
   return (uint8_t)(m != MOVE_NONE &&
                    (s >= (s16)(EVAL_MATE - 200) ||
                     s <= (s16)(-(EVAL_MATE - 200))));
@@ -451,6 +458,44 @@ static void sendBestMove(void) {
   s16 score;
   quiesceMax   = 4;
   thinkSeconds = levelSeconds(level);
+
+  /* Le patte AUTOMATICHE (75 halfmove, tripla ripetizione) sono pendenti:
+   * la ricerca normale (troncata dal limite di livello) non vede i matti
+   * e muove una mossa neutra, cosi' l'attacco di matto muore e la partita
+   * finisce con "75 MOSSE PATTA" anche a matto in arrivo. In questo stato
+   * si cerca invece con la ricerca cieca (depth 8, senza deadline): se
+   * vede un matto (per chi muove o contro) GIOCA la sua mossa, cosi' il
+   * matto atterra davvero; solo se non c'e' nessun matto nell'orizzonte
+   * la patta automatica chiude la partita (come il controllo a inizio
+   * turno di CHESS 2026). */
+  if (halfmove >= 150 || repetition_count() >= 2) {
+    s16 bs = 0;
+    u16 bb = blind_think(&bs);
+    DBG("BEST: patte pendenti, blind think=0x%04X score=%d\n",
+        (unsigned)bb, (int)bs);
+    if (bb == MOVE_NONE ||
+        (bs < (s16)(EVAL_MATE - 200) && bs > (s16)(-(EVAL_MATE - 200)))) {
+      sendGameOver(gameOverReasonM(0));  /* niente matto: patta */
+      return;
+    }
+    commit_move(bb);
+    recordMove(bb);
+    uint8_t bflags = 0;
+    if (in_check()) bflags |= F_CHECK;
+    uint8_t bover = gameOverReasonM(1);
+    if (bover) bflags |= F_GAMEOVER;
+    bflags |= drawFlags();
+    linkWriteByte(RSP_BEST_MOVE);
+    linkWriteByte((uint8_t)(bb & 0xFF));
+    linkWriteByte((uint8_t)((bb >> 8) & 0xFF));
+    linkWriteByte((uint8_t)((u16)bs & 0xFF));
+    linkWriteByte((uint8_t)(((u16)bs >> 8) & 0xFF));
+    linkWriteByte(thinkDepth);
+    linkWriteByte(bflags);
+    if (bover) sendGameOver(bover);
+    return;
+  }
+
   DBG("BEST: think(depth=%d, sec=%d)...\n", levelDepth(level), thinkSeconds);
 
   u16 best = think(levelDepth(level), 0, &score);
