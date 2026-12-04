@@ -72,7 +72,8 @@
 #define F_CHECK    0x01
 #define F_GAMEOVER 0x02
 #define F_DRAW50   0x04   /* 50 mosse: patta reclamabile, la partita continua */
-#define F_DRAWREP  0x08   /* posizione ripetuta: patta reclamabile, continua */
+#define F_DRAWREP  0x08   /* posizione ripetuta 3x: la partita finisce
+                             * (GAME_OVER RIPETIZIONE); flag transitorio */
 
 /* ---- livelli ---- */
 #define LEVEL_EASY   0

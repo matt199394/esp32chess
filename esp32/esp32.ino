@@ -360,20 +360,26 @@ static uint8_t levelSeconds(uint8_t lv) {
 }
 
 static uint8_t gameOverReason(void) {
-  /* Chiudono la partita solo le patte AUTOMATICHE (matto, stallo, materiale
-   * insufficiente, regola dei 75 halfmove, ripetizione 5x). Le patte
-   * RECLAMABILI (50 halfmove, ripetizione 3x) non chiudono: sono segnalate
-   * alla UI con F_DRAW50/F_DRAWREP (vedi drawFlags), cosi' una partita
-   * ancora decisiva non si chiude all'improvviso con un "PATTA". */
+  /* Chiudono la partita le patte AUTOMATICHE (matto, stallo, materiale
+   * insufficiente, regola dei 75 halfmove, RIpetizione TRIPlice) e le patte
+   * RECLAMABILI (50 halfmove) restano solo una segnalazione alla UI con
+   * F_DRAW50. Un matto a portata (mate in 1) prevale sulle patte
+   * automatiche: la partita non si chiude con "PATTA" quando il matto
+   * arriva alla mossa successiva. */
   if (!has_legal_moves())
     return in_check() ? OVER_MATE : OVER_STALEMATE;
-  if (halfmove >= 150)          return OVER_50MOVE;  /* regola dei 75 */
-  if (repetition_count() >= 4) return OVER_REPETITION;  /* 5 volte */
+  if (halfmove >= 150 || repetition_count() >= 2) {
+    if (mate_in_one()) return 0;      /* il matto vince sulla patta */
+    if (halfmove >= 150)  return OVER_50MOVE;      /* regola dei 75 */
+    return OVER_REPETITION;                        /* 3a volta: patta */
+  }
   if (insufficient_material()) return OVER_MATERIAL;
   return 0;
 }
 
-/* Patte reclamabili: solo segnalazione, la partita continua. */
+/* Patte reclamabili: solo segnalazione, la partita continua (la ripetizione
+ * tripla chiude in gameOverReason, quindi F_DRAWREP resta per gli stati
+ * transitori: arriva solo insieme a un GAME_OVER). */
 static uint8_t drawFlags(void) {
   uint8_t f = 0;
   if (halfmove >= 100)          f |= F_DRAW50;

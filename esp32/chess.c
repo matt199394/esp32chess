@@ -1004,6 +1004,27 @@ u8 has_legal_moves(void)
     return (u8)(legal_moves(buf) != 0);
 }
 
+/* 1 se chi ha il tratto puo' dare matto con una sola mossa: il matto
+ * imminente prevale sulle patte automatiche (regola dei 75 halfmove,
+ * ripetizione), che altrimenti chiuderebbero la partita con "PATTA"
+ * proprio quando il matto e' a portata. */
+u8 mate_in_one(void)
+{
+    static u16 list[MAXMOVES];
+    static u16 buf[MAXMOVES];
+    u8 n = legal_moves(list);
+    u8 i;
+
+    for (i = 0; i < n; i++) {
+        u8 mate;
+        if (!push_move(list[i])) continue;
+        mate = (u8)(legal_moves(buf) == 0 && in_check());
+        pop_move(list[i]);
+        if (mate) return 1;
+    }
+    return 0;
+}
+
 /* L'UI puo' mandare l'arrocco come re +/-2 (tastiera e1g1): lo si traduce
  * nella forma re-prende-torre usata dal 960; le mosse normali restano
  * invariate. */

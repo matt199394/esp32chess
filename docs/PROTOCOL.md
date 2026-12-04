@@ -192,16 +192,17 @@ bit 14..15 promozione: 0=N, 1=B, 2=R, 3=Q
 | 0 | `F_CHECK` | `BEST_MOVE`: l'umano è sotto scacco dopo la risposta del computer. `MOVED`: la mossa dell'umano dà scacco |
 | 1 | `F_GAMEOVER` | solo `BEST_MOVE`: subito dopo segue un messaggio `GAME_OVER` |
 | 2 | `F_DRAW50` | 50 halfmove senza pedoni/catture: patta **reclamabile**, la partita continua |
-| 3 | `F_DRAWREP` | posizione ripetuta 3 volte: patta **reclamabile**, la partita continua |
+| 3 | `F_DRAWREP` | posizione ripetuta 3 volte: la partita finisce con `GAME_OVER` reason 4 (il flag arriva solo transitorio, insieme al `GAME_OVER`) |
 
 ### `GAME_OVER`
 
-Chiudono la partita solo le patte **automatiche**; `reason`: 0 lista semimosse
+Chiudono la partita le patte **automatiche**; `reason`: 0 lista semimosse
 esaurita (replay delle famose: risultato storico, non un matto), 1 matto,
-2 stallo, 3 regola dei 75 halfmove, 4 ripetizione 5 volte, 5 materiale
-insufficiente. Le patte reclamabili (50 halfmove, tripla ripetizione) NON
-chiudono la partita: arrivano come flag `F_DRAW50`/`F_DRAWREP` e la UI le
-mostra come avviso.
+2 stallo, 3 regola dei 75 halfmove, 4 ripetizione tripla, 5 materiale
+insufficiente. La patta reclamabile (50 halfmove) NON chiude la partita:
+arriva come flag `F_DRAW50` e la UI la mostra come avviso. Un matto a
+portata (mate in 1) prevale sulle patte automatiche (75 halfmove e
+ripetizione): la partita continua finché il matto non viene dato.
 `winner`: 0 bianco, 1 nero, `0xFF` = patta.
 
 ## Replay delle partite famose
