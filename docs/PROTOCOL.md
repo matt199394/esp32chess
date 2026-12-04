@@ -200,9 +200,11 @@ Chiudono la partita le patte **automatiche**; `reason`: 0 lista semimosse
 esaurita (replay delle famose: risultato storico, non un matto), 1 matto,
 2 stallo, 3 regola dei 75 halfmove, 4 ripetizione tripla, 5 materiale
 insufficiente. La patta reclamabile (50 halfmove) NON chiude la partita:
-arriva come flag `F_DRAW50` e la UI la mostra come avviso. Un matto a
-portata (mate in 1) prevale sulle patte automatiche (75 halfmove e
-ripetizione): la partita continua finché il matto non viene dato.
+arriva come flag `F_DRAW50` e la UI la mostra come avviso. Un matto in
+corso prevale sulle patte automatiche (75 halfmove e ripetizione): se la
+ricerca vede un matto nel proprio orizzonte (mate in 1, oppure matto
+fino a 3 mosse rilevato da una ricerca dedicata cieca alle patte
+automatiche), la partita continua finché il matto non viene dato.
 `winner`: 0 bianco, 1 nero, `0xFF` = patta.
 
 ## Replay delle partite famose
