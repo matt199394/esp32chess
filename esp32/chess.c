@@ -41,6 +41,7 @@ typedef struct {
     u8  rookTo;
     u8  kingTo;        /* arrocco: casa finale del re (960) */
     u16 key;
+    u16 pawnKey;
 } Undo;
 
 static Undo undos[MAXSEARCH];
@@ -60,6 +61,28 @@ static u16 zEp[8];
 static u16 zSide;
 static u8  sq64[128];
 static u8  pstIdx[2][128];
+
+/* history heuristic: [pezzo][casa di destinazione], valori 0..90 sempre
+ * sotto il minimo MVV-LVA delle catture (100) e dei killer (95) */
+static u8  histTab[15][64];
+
+/* struttura pedoni: hash 16 bit dei soli pedoni (mantenuto in modo
+ * incrementale da key_piece dentro make/unmake) + cache del punteggio di
+ * pawn_calc(): evaluate() gira a ogni foglia e una scansione completa
+ * delle case costa troppo; il punteggio si ricalcola solo quando la
+ * struttura pedoni cambia davvero. refresh_eval() invalida la cache a
+ * ogni ricostruzione della board (new_game, setup custom) */
+static u16 pawnKey;
+static u16 pawnCache[8][2];   /* [][0] = chiave, [][1] = punteggio (s16) */
+static u8  pawnCi;            /* indice round-robin di rimpiazzo */
+
+/* lavagne di lavoro di pawn_calc(): statiche e non ricorsive (ogni voce
+ * e' scritta prima di essere letta a ogni chiamata). Le tabelle sono
+ * lunghe 10 con sentinelle ai bordi (0 e 9): le colonne reali stanno in
+ * 1..8, cosi' i controlli f-1/f+1 non hanno casi speciali per le colonne
+ * a e h. pwBBot sentinella = 8 (nessun pedone nero "avanti"), pwWTop = 0 */
+static u8  pwWCnt[10], pwBCnt[10], pwWTop[10], pwBBot[10];
+static u8  pwW, pwB, pwWt, pwBb;    /* temporanei di colonna */
 
 /* stato del re calcolato una volta per nodo */
 static u8 pinKind[128];       /* 0 = libero, 1 = colonna, 2 = traversa,
@@ -212,6 +235,14 @@ void init_engine(void)
             pstIdx[WHITE][sq] = (u8)(((7 - rank) << 3) | file);
             pstIdx[BLACK][sq] = q;
         }
+
+    memset(histTab, 0, sizeof(histTab));
+
+    /* struttura pedoni: chiave a zero e cache invalidata con chiavi
+     * impossibili (0xFFFF non puo' coincidere con pawnKey = 0) */
+    pawnKey = 0;
+    pawnCi = 0;
+    for (t = 0; t < 8; t++) pawnCache[t][0] = 0xFFFFu;
 }
 
 void new_game(void)
@@ -640,10 +671,11 @@ static s16 pval(u8 p, u8 sq)
 
 void refresh_eval(void)
 {
-    u8 rank, file, sq, p, t;
+    u8 rank, file, sq, p, t, i;
 
     evalWhite = 0;
     npm = 0;
+    pawnKey = 0;
     for (rank = 0; rank < 8; rank++)
         for (file = 0; file < 8; file++) {
             sq = (u8)((rank << 4) | file);
@@ -652,7 +684,12 @@ void refresh_eval(void)
             evalWhite = (s16)(evalWhite + pval(p, sq));
             t = PT(p);
             if (t != PAWN && t != KING) npm = (s16)(npm + pieceVal[t]);
+            else if (t == PAWN) pawnKey ^= zPiece[p][sq64[sq]];
         }
+    /* cache invalidata con chiavi impossibili rispetto al pawnKey
+     * corrente: nessun falso hit dopo setup, new_game o undo di coppia */
+    for (i = 0; i < 8; i++) pawnCache[i][0] = (u16)(pawnKey ^ 0xFFFFu);
+    pawnCi = 0;
 }
 
 static u8 is_promo(u16 m)
@@ -663,7 +700,13 @@ static u8 is_promo(u16 m)
 
 static void key_piece(u8 sq, u8 pc)
 {
-    if (pc) posKey ^= zPiece[pc][sq64[sq]];
+    if (pc) {
+        posKey ^= zPiece[pc][sq64[sq]];
+        /* le chiamate in make_move coprono gia' partenze, arrivi, catture
+         * (anche en passant) e promozioni: la stessa mossa aggiorna
+         * l'hash della sola struttura pedoni */
+        if (PT(pc) == PAWN) pawnKey ^= zPiece[pc][sq64[sq]];
+    }
 }
 
 static void make_move(u16 m)
@@ -684,6 +727,7 @@ static void make_move(u16 m)
     u->rookTo   = 0xFF;
     u->kingTo   = to;
     u->key      = posKey;
+    u->pawnKey  = pawnKey;
     u->eval     = evalWhite;
     u->npm      = npm;
 
@@ -819,6 +863,7 @@ static void unmake_move(u16 m)
     epSq = u->ep;
     halfmove = u->halfmove;
     posKey = u->key;
+    pawnKey = u->pawnKey;
     evalWhite = u->eval;
     npm = u->npm;
 }
@@ -1044,6 +1089,85 @@ u16 castle_normalize(u16 m)
 }
 
 /* ------------------------------------------------------------------ */
+/* struttura pedoni (da chess2026)                                     */
+/* ------------------------------------------------------------------ */
+
+/* bonus pedone passato per traversa di avanzamento (bianco: r = 1..6,
+ * nero: 7 - r): cresce veloce vicino alla promozione, 0 sulle traverse
+ * impossibili per un pedone. dblPen/isoPen indicizzate per numero di
+ * pedoni: raddoppiati -12 per pedone in eccesso, isolati -14 a pedone.
+ * Bonus max 80 < minimo MVV-LVA 100: l'ordinamento resta stabile */
+static const s8 passBonus[8] = { 0, 2, 6, 14, 28, 50, 80, 0 };
+static const s8 dblPen[8]    = { 0, 12, 24, 36, 48, 60, 72, 84 };
+static const s8 isoPen[9]    = { 0, 14, 28, 42, 56, 70, 84, 98, 112 };
+
+static s16 pawn_calc(void)
+{
+    u8 f, r, s, p;
+    s16 v;
+
+    for (f = 0; f < 10; f++) {
+        pwWCnt[f] = 0; pwBCnt[f] = 0;
+        pwWTop[f] = 0; pwBBot[f] = 8;
+    }
+    /* una colonna alla volta: il bianco piu' spinto e' l'ultimo visto
+     * (le traverse crescono), il nero piu' avanzato e' il primo visto */
+    for (f = 0; f < 8; f++) {
+        pwW = 0; pwB = 0; pwWt = 0; pwBb = 8;
+        for (r = 0, s = f; r < 8; r++, s += 16) {
+            p = board[s];
+            if (!p || PT(p) != PAWN) continue;
+            if (PC(p) == WHITE) { pwW++; pwWt = r; }
+            else { if (pwB == 0) pwBb = r; pwB++; }
+        }
+        pwWCnt[f + 1] = pwW; pwBCnt[f + 1] = pwB;
+        pwWTop[f + 1] = pwWt; pwBBot[f + 1] = pwBb;
+    }
+    /* penalita' e passati nella stessa passata: il bianco in colonna f
+     * alla traversa r e' passato se non esiste pedone nero (traversa < r)
+     * in f-1..f+1, cioe' pwBBot >= r su tutte; per il nero vale il
+     * simmetrico con pwWTop <= r. Bonus solo al pedone piu' avanzato */
+    v = 0;
+    for (f = 1; f < 9; f++) {
+        r = pwWTop[f];
+        if (pwWCnt[f]) {
+            v = (s16)(v - dblPen[pwWCnt[f] - 1]);
+            if (pwWCnt[f - 1] == 0 && pwWCnt[f + 1] == 0)
+                v = (s16)(v - isoPen[pwWCnt[f]]);
+            if (pwBBot[f - 1] >= r && pwBBot[f] >= r && pwBBot[f + 1] >= r)
+                v = (s16)(v + passBonus[r]);
+        }
+        r = pwBBot[f];
+        if (pwBCnt[f]) {
+            v = (s16)(v + dblPen[pwBCnt[f] - 1]);
+            if (pwBCnt[f - 1] == 0 && pwBCnt[f + 1] == 0)
+                v = (s16)(v + isoPen[pwBCnt[f]]);
+            if (pwWTop[f - 1] <= r && pwWTop[f] <= r && pwWTop[f + 1] <= r)
+                v = (s16)(v - passBonus[7 - r]);
+        }
+    }
+    return v;
+}
+
+/* cache a 8 voci indicizzata dal pawnKey: il punteggio dipende solo dalla
+ * struttura pedoni, quindi ogni struttura si calcola una volta per ricerca
+ * anche se evaluate() gira a migliaia di foglie */
+static s16 pawn_struct(void)
+{
+    u8 i;
+    s16 v;
+
+    for (i = 0; i < 8; i++)
+        if (pawnCache[i][0] == pawnKey)
+            return (s16)pawnCache[i][1];
+    v = pawn_calc();
+    pawnCache[pawnCi][0] = pawnKey;
+    pawnCache[pawnCi][1] = (u16)v;
+    pawnCi = (u8)((pawnCi + 1) & 7);
+    return v;
+}
+
+/* ------------------------------------------------------------------ */
 /* valutazione                                                         */
 /* ------------------------------------------------------------------ */
 
@@ -1053,6 +1177,8 @@ s16 evaluate(void)
     VLOCAL u8 iw, ib;
 
     v = evalWhite;
+
+    v = (s16)(v + pawn_struct());
 
     if (npm <= 1300) {
         iw = pstIdx[WHITE][kingSq[WHITE]];
@@ -1124,6 +1250,9 @@ u8 insufficient_material(void)
 u8 quiesceMax = 4;      /* profondita' massima della quiescenza */
 u8 thinkSeconds = 0;    /* 0 = nessun limite di tempo */
 u8 thinkDepth;          /* ultima profondita' completata */
+/* 1 = la ricerca ignora i tagli di patta automatica (50/75 halfmove e
+ * ripetizione): serve al probe dei matti in orizzonte del firmware */
+u8 blindDraws = 0;
 
 static u16 killer[MAXPLY][2];   /* mosse che hanno causato un taglio */
 
@@ -1307,7 +1436,7 @@ static s16 search(s8 depth, s16 alpha, s16 beta, u8 ply)
 {
     u16 *list;
     s16 *sc;
-    u8 n, i, k, chk, legal = 0, svTok;
+    u8 n, i, k, kq, ord, chk, legal = 0, svTok;
     u16 m;
     s16 score, best = -EVAL_INF;
 
@@ -1316,8 +1445,10 @@ static s16 search(s8 depth, s16 alpha, s16 beta, u8 ply)
     time_check();
     if (stopFlag) return 0;
     if (ply >= (u8)(MAXPLY - 1)) return evaluate();
-    if (halfmove >= 100) return 0;
-    if (halfmove >= 8 && repetition_count()) return 0;
+    if (!blindDraws) {
+        if (halfmove >= 100) return 0;
+        if (halfmove >= 8 && repetition_count()) return 0;
+    }
     if (depth <= 0) return quiesce(alpha, beta, ply, 0);
 
     list = moveBuf[ply];
@@ -1332,8 +1463,21 @@ static s16 search(s8 depth, s16 alpha, s16 beta, u8 ply)
     i = k;
     if (killer[ply][0]) i = promote_move(list, n, i, killer[ply][0]);
     if (killer[ply][1]) i = promote_move(list, n, i, killer[ply][1]);
+    kq = i;
+    if (kq > k) {                   /* i killer sopra la history (95) */
+        sc[k] = 95;
+        if (kq > k + 1) sc[k + 1] = 95;
+    }
+    ord = kq;
+    if (depth >= 2) {
+        /* dai nodi a depth 2 in su ordina anche le tranquille con la
+         * history: il costo della selezione e' ripagato dai tagli */
+        ord = n;
+        for (i = kq; i < n; i++)
+            sc[i] = (s16)histTab[board[M_FROM(list[i])]][sq64[M_TO(list[i])]];
+    }
     for (i = 0; i < n; i++) {
-        m = (i < k) ? pick(list, sc, k, i) : list[i];
+        m = (i < ord) ? pick(list, sc, ord, i) : list[i];
         if (chk) {
             if (!push_legal(m)) continue;
         } else {
@@ -1349,7 +1493,16 @@ static s16 search(s8 depth, s16 alpha, s16 beta, u8 ply)
         if (score > best) best = score;
         if (best > alpha) alpha = best;
         if (alpha >= beta) {
-            if (!is_tactical(m)) {          /* killer: solo mosse tranquille */
+            if (!is_tactical(m)) {          /* killer e history: solo tranquille */
+                /* history limitata: l'incremento netto e' bonus - v/4, cosi'
+                 * il valore si assesta verso 4*bonus senza incollarsi al
+                 * tetto come la vecchia saturazione. Nessuna moltiplica
+                 * o divisione: solo shift */
+                u8 pc2 = board[M_FROM(m)];
+                u8 *hp = &histTab[pc2][sq64[M_TO(m)]];
+                s16 hv = (s16)((s16)*hp + (s16)((depth + 1) * (depth + 1))
+                               - (s16)(*hp >> 2));
+                *hp = (u8)((hv > 90) ? 90 : hv);
                 killer[ply][1] = killer[ply][0];
                 killer[ply][0] = m;
             }

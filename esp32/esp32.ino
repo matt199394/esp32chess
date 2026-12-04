@@ -360,16 +360,40 @@ static uint8_t levelSeconds(uint8_t lv) {
 }
 
 static uint8_t gameOverReason(void) {
-  /* Chiudono la partita le patte AUTOMATICHE (matto, stallo, materiale
-   * insufficiente, regola dei 75 halfmove, RIpetizione TRIPlice) e le patte
-   * RECLAMABILI (50 halfmove) restano solo una segnalazione alla UI con
-   * F_DRAW50. Un matto a portata (mate in 1) prevale sulle patte
-   * automatiche: la partita non si chiude con "PATTA" quando il matto
-   * arriva alla mossa successiva. */
+  return gameOverReasonM(0);
+}
+
+/* probe dei matti in orizzonte: riesegue una ricerca CIECA alle patte
+ * automatiche (blindDraws). Serve perche' oltre 100 halfmove la ricerca
+ * normale restituisce 0 in ogni nodo e non puo' mai "vedere" un matto:
+ * senza questo probe il mateSeen dal punteggio sarebbe morto esattamente
+ * nello scenario segnalato (AI vs AI lunga, matto in 2 + halfmove alto).
+ * Si attiva solo quando le patte automatiche stanno per chiudere la
+ * partita: costo trascurabile. depth 6 = matto fino a 3 mosse;
+ * nodeLimit limita il caso peggiore. */
+static uint8_t mate_in_horizon(void) {
+  s16 s = 0;
+  u16 m;
+  blindDraws = 1;
+  m = think(6, 400000, &s);
+  blindDraws = 0;
+  return (uint8_t)(m != MOVE_NONE &&
+                   (s >= (s16)(EVAL_MATE - 200) ||
+                    s <= (s16)(-(EVAL_MATE - 200))));
+}
+
+/* mateInHorizon: un matto e' nel proprio orizzonte (|score| >=
+ * EVAL_MATE-200, in entrambe le direzioni). Le patte AUTOMATICHE
+ * (75 halfmove, ripetizione tripla) non chiudono in quel caso: un attacco
+ * di matto in corso arriva fino al matto ("SCACCO MATTO") invece di finire
+ * con "75 MOSSE PATTA" a meta' manovra. Chiudono comunque la partita
+ * matto/stallo/materiale insufficiente; le patte RECLAMABILI (50 halfmove)
+ * restano una segnalazione (F_DRAW50). */
+static uint8_t gameOverReasonM(uint8_t mateInHorizon) {
   if (!has_legal_moves())
     return in_check() ? OVER_MATE : OVER_STALEMATE;
   if (halfmove >= 150 || repetition_count() >= 2) {
-    if (mate_in_one()) return 0;      /* il matto vince sulla patta */
+    if (mateInHorizon || mate_in_one() || mate_in_horizon()) return 0;
     if (halfmove >= 150)  return OVER_50MOVE;      /* regola dei 75 */
     return OVER_REPETITION;                        /* 3a volta: patta */
   }
@@ -441,7 +465,11 @@ static void sendBestMove(void) {
 
   uint8_t flags = 0;
   if (in_check()) flags |= F_CHECK;  /* l'umano e' sotto scacco */
-  uint8_t over = gameOverReason();
+  /* matto visto dalla ricerca (in arrivo, per chi muoveva o contro di
+   * lui): le patte automatiche non chiudono, il matto deve atterrare */
+  uint8_t mateSeen = (uint8_t)(score >= (s16)(EVAL_MATE - 200) ||
+                               score <= (s16)(-(EVAL_MATE - 200)));
+  uint8_t over = gameOverReasonM(mateSeen);
   if (over) flags |= F_GAMEOVER;
   flags |= drawFlags();
 

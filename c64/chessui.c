@@ -646,13 +646,17 @@ static u8 mc_byte(u8 h, u8 body, u8 edge)
 
 /* riscrive i glifi dei pezzi nel charset (glyph 64-171) nello stile
  * corrente: la sorgente e' la tabella RODATA glyph_hi, mai toccata, quindi
- * le due passate (neri poi bianchi) non si inquinano a vicenda */
+ * le due passate (neri poi bianchi) non si inquinano a vicenda.
+ * In MC i neri restano solidi (silhouette del glifo nero); i bianchi
+ * diventano pieni: la silhouette e' l'uni-one del glifo a contorno e del
+ * glifo nero dello stesso pezzo (byte AND fra le due forme, coppie 00 o
+ * 11), cosi' l'interno non mostra piu' il colore della casa. */
 static void pieces_apply(void)
 {
     const u8 *src = (const u8 *)glyph_hi;
     u8 *dst = (u8 *)(CHR_BASE + 64 * 8);
     u16 g, o;
-    u8 b, body, edge;
+    u8 b;
 
     if (!mcMode) {
         memcpy(dst, src, 108 * 8);
@@ -660,10 +664,15 @@ static void pieces_apply(void)
     }
     for (g = 0; g < 108; g++) {
         o = (u16)(g * 8);
-        body = (u8)((g >= 54) ? 0x55 : 0xAA);
-        edge = (u8)((g >= 54) ? 0x55 : 0x00);
-        for (b = 0; b < 8; b++)
-            dst[o + b] = mc_byte(src[o + b], body, edge);
+        if (g < 54) {
+            for (b = 0; b < 8; b++)
+                dst[o + b] = mc_byte(src[o + b], 0xAA, 0x00);
+        } else {
+            u16 ob = (u16)((g - 54) * 8);   /* glifo nero corrispondente */
+            for (b = 0; b < 8; b++)
+                dst[o + b] = mc_byte((u8)(src[o + b] & src[ob + b]),
+                                     0x55, 0x55);
+        }
     }
 }
 

@@ -103,6 +103,7 @@ extern u32 nodes;         /* nodi visitati dall'ultima think() */
 extern u8  quiesceMax;    /* profondita' massima della quiescenza (0 = off) */
 extern u8  thinkSeconds;  /* limite di tempo per think() (0 = nessuno) */
 extern u8  thinkDepth;    /* ultima profondita' completata da think() */
+extern u8  blindDraws;    /* 1 = ricerca senza i tagli di patta automatica */
 
 /* valutazione (centipedoni) usata dalla ricerca */
 #define EVAL_INF  30000
