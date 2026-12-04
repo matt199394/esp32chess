@@ -1,12 +1,13 @@
-/* protocol.h - costanti del protocollo C64 <-> ESP32 (bozza v0)
- * KEEP IN SYNC con esp32/protocol.h e docs/PROTOCOL.md
+/* protocol.h - costanti del protocollo ESP32 <-> C64 (bozza v0)
+ * KEEP IN SYNC con c64/protocol.h e docs/PROTOCOL.md
  */
 #ifndef PROTOCOL_H
 #define PROTOCOL_H
 
 /* ---- comandi C64 -> ESP32 ---- */
 #define CMD_NEW_GAME  0x4E   /* 'N' */
-#define CMD_SET_COLOR 0x43   /* 'C' + 1 byte: 0 bianco, 1 nero */
+#define CMD_SET_COLOR 0x43   /* 'C' + 1 byte: 0 bianco, 1 nero,
+                             * 2 = nessun lato umano (AI vs AI) */
 #define CMD_SET_LEVEL 0x4C   /* 'L' + 1 byte: 0..3 */
 #define CMD_MOVE      0x4D   /* 'M' + 2 byte: mossa lo, hi */
 #define CMD_UNDO      0x55   /* 'U' */
@@ -31,6 +32,15 @@
                              * bianca a1..h1 (la nera e' la specchiata a8..h8);
                              * risponde ACK o RSP_ILLEGAL se il layout non
                              * e' un Chess960 valido */
+#define CMD_CUSTOM_LOAD 0x57 /* 'W' + 64 byte: posizione completa (a8..h1,
+                             * byte pezzo MAKE_PIECE, 0 = vuota) + 1 byte:
+                             * lato al tratto. L'ESP32 convalida (esattamente
+                             * i due re, re del lato non di turno non in
+                             * presa) e installa la partita: ACK, oppure
+                             * RSP_ERR_KINGS / RSP_ERR_CHECK. La posizione
+                             * resta nella RAM dell'ESP32: UNDO e resync
+                             * la ricaricano finche' NEW_GAME/QUIT non la
+                             * azzerano. */
 
 /* ---- risposte ESP32 -> C64 ---- */
 #define RSP_ILLEGAL   0x00
@@ -41,6 +51,9 @@
 #define RSP_MOVED     0x05   /* mossa accettata (umano o replay famosa):
                              * + flags (u8) e, nel replay, + m lo + m hi */
                                /*   flags: F_CHECK | F_DRAW50 | F_DRAWREP */
+#define RSP_ERR_KINGS 0x06   /* CMD_CUSTOM_LOAD: re mancanti/duplicati */
+#define RSP_ERR_CHECK 0x07   /* CMD_CUSTOM_LOAD: re del lato non di turno
+                             * in presa (posizione illegale) */
 #define OVER_LIST_END 0      /* GAME_OVER: lista semimosse esaurita (famose) */
 
 /* ---- reason di GAME_OVER ---- */

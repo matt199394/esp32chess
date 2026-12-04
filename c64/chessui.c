@@ -95,15 +95,17 @@ static const unsigned char promoType[4] = { KNIGHT, BISHOP, ROOK, QUEEN };
 #define RANK_COL_R 38
 
 #define MOVE_ROW   1
-#define VAL_ROW    4
-#define DEPTH_ROW  5
-#define CHECK_ROW  6
 #define TIME_YOU_ROW 2
 #define TIME_AI_ROW  3              /* timer subito sotto titolo e mossa AI */
-#define HIST_HEAD    7              /* intestazione sopra l'elenco mosse */
-#define HIST_COLROW  8              /* testate delle due colonne YOU/AI   */
-#define HIST_ROW     9
-#define HIST_ROWS    11
+#define VAL_ROW    4               /* valutazione e profondita' sulla stessa riga */
+#define MAT_YOU_ROW 5               /* bilancio materiale: pezzi persi/riga */
+#define MAT_AI_ROW  6
+#define MAT_BAL_ROW 7               /* saldo "bal +n/-n" */
+#define CHECK_ROW  8
+#define HIST_HEAD    9              /* intestazione sopra l'elenco mosse */
+#define HIST_COLROW  10             /* testate delle due colonne YOU/AI   */
+#define HIST_ROW     11
+#define HIST_ROWS    9
 #define PROMPT_ROW 20
 #define MSG_ROW    21
 #define OVER_ROW   22
@@ -130,9 +132,14 @@ static u8 lboard[128];
 static u8 lside;
 static s8 lep;                      /* casa en passant (per il display) */
 
-static u16 hist[400];
+/* La partita vera sta nella RAM dell'ESP32 (gameHist): la UI tiene solo
+ * l'anello delle ultime HIST_SAN_N semimosse, sufficiente per la finestra
+ * storia + l'ultima mossa. Undo e resync ricaricano tutto dallo storico
+ * dell'ESP32 (GET_HIST) applicando le mosse in streaming. */
+#define HIST_SAN_N  (2 * HIST_ROWS)
+static u16 hist[HIST_SAN_N];
 static u16 histN;
-static u8 histSan[400][8];          /* SAN di ogni semimossa (per show_history) */
+static u8 histSan[HIST_SAN_N][8];
 static u8 pendSan[8];               /* SAN della mossa in attesa di conferma */
 
 /* partite famose: mantieni allineato con FAME_COUNT in esp32/famous_games.h
@@ -182,6 +189,20 @@ static u8 exActive = 0xFF;
 static u8 humanColor;
 static u8 level;
 static u8 flip;                     /* 1 = scacchiera ruotata (umano nero) */
+static u8 aiVsAi;                   /* 1 = partita AI (bianco) vs AI (nero) */
+static u8 ai1Level, ai2Level;       /* livelli delle due AI (AI VS AI) */
+static u8 mcMode;                   /* 0 = pezzi hires, 1 = multicolor */
+
+/* Posizione custom (editor): base 8x8 a8..h1, lato al tratto e flag
+ * "partita da posizione custom in corso" (come exActive per gli esercizi:
+ * undo e resync ricostruiscono la board da qui). La copia validata vive
+ * anche sull'ESP32, che la tiene nella sua RAM (niente spazio sprecato
+ * sul C64). */
+static u8 customBoard[64];
+static u8 customSide;
+static u8 customActive;
+
+static void game_reset_local(void);   /* reset UI: definito sotto */
 
 /* ultima mossa (0xFF = nessuna) e cursore joystick */
 static u8 h1, h2;
@@ -405,7 +426,9 @@ static void scr_put(u8 x, u8 y, u8 code, u8 color)
 {
     u16 o = (u16)(y * 40 + x);
     POKE((u16)(SCR_BASE + o), code);
-    POKE((u16)(COL_BASE + o), color);
+    /* con MCM attivo i colori >= 8 rendono la cella multicolor: i testi
+     * restano hires usando solo i colori 0-7 */
+    POKE((u16)(COL_BASE + o), mcMode ? (u8)(color & 7) : color);
 }
 
 static void scr_puts(u8 x, u8 y, const char *s, u8 color)
@@ -438,11 +461,8 @@ static void scr_blank(u8 x, u8 y, u8 n, u8 color)
 
 static void scr_clear(void)
 {
-    u16 i;
-    for (i = 0; i < 1000; i++) {
-        POKE((u16)(SCR_BASE + i), 0x20);
-        POKE((u16)(COL_BASE + i), COLOR_WHITE);
-    }
+    memset((void *)SCR_BASE, 0x20, 1000);
+    memset((void *)COL_BASE, COLOR_WHITE, 1000);
 }
 
 /* voce di menu: colonna 0 = cursore (freccia se selezionata, spazio altrimenti);
@@ -542,6 +562,12 @@ static void sfx_gameover(void)
     sid_note(0x10C5, 0x10, 14);
 }
 
+/* tick breve dello scorrimento dei menu/editor (cursore su/giu', fuoco) */
+static void sfx_menu(void)
+{
+    sid_note(0x4313, 0x10, 3);
+}
+
 /* ================================================================== */
 /* charset custom                                                     */
 /* ================================================================== */
@@ -560,15 +586,12 @@ static const unsigned char hintArrow[8] = {
 
 static void install_charset(void)
 {
-    u8 t, cell, i, c;
-    u16 j;
+    u8 i;
 
-    for (j = 0; j < 2048; j++)
-        POKE((u16)(CHR_BASE + j), 0x00);
+    memset((void *)CHR_BASE, 0x00, 2048);
 
     /* font testo: solo i glyph 0x00-0x3F (A-Z, cifre, punteggiatura) */
-    for (j = 0; j < 512; j++)
-        POKE((u16)(CHR_BASE + j), font_writer[j]);
+    memcpy((void *)CHR_BASE, font_writer, 512);
 
     /* cursore dei menu: freccia al posto del glyph '<' (mai usato) */
     for (i = 0; i < 8; i++)
@@ -581,19 +604,79 @@ static void install_charset(void)
 
     /* blocco solido al glyph 0xE0: case vuote (tutti i bit a 1 =
      * colore casa dal color RAM) */
-    for (j = 0; j < 8; j++)
-        POKE((u16)(CHR_BASE + 0xE0 * 8 + j), 0xFF);
+    for (i = 0; i < 8; i++)
+        POKE((u16)(CHR_BASE + 0xE0 * 8 + i), 0xFF);
 
     /* pezzi Don's Gambit: glyph hires da 0x40 (neri solidi) e 0x76
      * (bianchi contorno), 9 caratteri per pezzo, byte gia' decodificati */
-    for (c = 0; c < 2; c++) {
-        for (t = 0; t < 6; t++) {
-            for (cell = 0; cell < 9; cell++) {
-                u16 a = (u16)(CHR_BASE + (64 + c * 54 + t * 9 + cell) * 8);
-                for (i = 0; i < 8; i++)
-                    POKE((u16)(a + i), glyph_hi[c][t][cell][i]);
-            }
-        }
+    memcpy((void *)(CHR_BASE + 64 * 8), glyph_hi, 108 * 8);
+}
+
+/* ================================================================== */
+/* stile pezzi: hires / multicolor (da CHESS 2026)                     */
+/* ================================================================== */
+
+/* In MC le coppie di bit valgono: 00 = $D021 (contorno), 01 = $D022
+ * (corpo dei bianchi), 10 = $D023 (corpo dei neri), 11 = color RAM
+ * (campo della casa). Con MCM attivo la color RAM accetta solo i
+ * colori 0-7: i grigi della scacchiera hires diventano giallo/verde. */
+#define MC_BODY_WHITE COLOR_WHITE
+#define MC_BODY_BLACK COLOR_BLACK
+#define MC_SQ_DARK    COLOR_GREEN
+#define MC_SQ_LIGHT   COLOR_YELLOW
+
+/* un byte hires (campo a bit 1, corpo a bit 0) -> byte multicolor: la
+ * coppia 11 resta color RAM, la coppia 00 diventa il corpo (0x55 = 01
+ * bianchi, 0xAA = 10 neri), la coppia mista diventa edge (0x00 =
+ * contorno nero per i neri, invisibile sul corpo nero; per i bianchi
+ * 0x55, cosi' il pezzo resta tutto bianco senza profilo). */
+static u8 mc_byte(u8 h, u8 body, u8 edge)
+{
+    u8 out = 0, m = 0xC0, i, pair;
+
+    for (i = 0; i < 4; i++) {
+        pair = (u8)(h & m);
+        if (pair == 0)       pair = (u8)(body & m);
+        else if (pair != m)  pair = (u8)(edge & m);
+        out |= pair;
+        m >>= 2;
+    }
+    return out;
+}
+
+/* riscrive i glifi dei pezzi nel charset (glyph 64-171) nello stile
+ * corrente: la sorgente e' la tabella RODATA glyph_hi, mai toccata, quindi
+ * le due passate (neri poi bianchi) non si inquinano a vicenda */
+static void pieces_apply(void)
+{
+    const u8 *src = (const u8 *)glyph_hi;
+    u8 *dst = (u8 *)(CHR_BASE + 64 * 8);
+    u16 g, o;
+    u8 b, body, edge;
+
+    if (!mcMode) {
+        memcpy(dst, src, 108 * 8);
+        return;
+    }
+    for (g = 0; g < 108; g++) {
+        o = (u16)(g * 8);
+        body = (u8)((g >= 54) ? 0x55 : 0xAA);
+        edge = (u8)((g >= 54) ? 0x55 : 0x00);
+        for (b = 0; b < 8; b++)
+            dst[o + b] = mc_byte(src[o + b], body, edge);
+    }
+}
+
+/* applica lo stile corrente: glifi dei pezzi + bit MCM del VIC */
+static void style_apply(void)
+{
+    pieces_apply();
+    if (mcMode) {
+        POKE(0xD022, MC_BODY_WHITE);
+        POKE(0xD023, MC_BODY_BLACK);
+        POKE(0xD016, (u8)(PEEK(0xD016) | 0x10));
+    } else {
+        POKE(0xD016, (u8)(PEEK(0xD016) & (u8)~0x10));
     }
 }
 
@@ -646,6 +729,20 @@ static void ex_load_local(u8 idx) {
         if (p) lboard[(u8)(((7 - (i >> 3)) << 4) | (i & 7))] = p;
     }
     lside = exSide[idx];
+    lep = -1;
+}
+
+/* board locale dalla posizione custom dell'editor (base 8x8, a8..h1);
+ * la stessa base vive validata sull'ESP32 (customBoard lato motore) */
+static void custom_load_local(void) {
+    u8 i;
+
+    memset(lboard, 0, sizeof(lboard));
+    for (i = 0; i < 64; i++) {
+        u8 p = customBoard[i];
+        if (p) lboard[(u8)(((7 - (i >> 3)) << 4) | (i & 7))] = p;
+    }
+    lside = customSide;
     lep = -1;
 }
 
@@ -746,6 +843,7 @@ static u8 square_color(u8 sq)
                                                         : COLOR_LIGHTRED);
         if (sq == joyCursor) return COLOR_CYAN;
     }
+    if (mcMode) return (u8)(((rank + file) & 1) ? MC_SQ_LIGHT : MC_SQ_DARK);
     return (u8)(((rank + file) & 1) ? COLOR_GRAY3 : COLOR_BLUE);
 }
 
@@ -758,6 +856,7 @@ static void draw_square(u8 sq)
     p = lboard[sq];
     if (emptyBoard) p = 0;
     col = square_color(sq);
+    if (mcMode) col = (u8)(col | 8);   /* bit 3 = cella multicolor */
     r = flip ? (u8)(sq >> 4) : (u8)(7 - (sq >> 4));
     f = flip ? (u8)(7 - (sq & 7)) : (u8)(sq & 7);
     x = (u8)(BOARD_X + 3 * f);
@@ -779,7 +878,7 @@ static void draw_board(void)
 
     scr_clear();
     scr_puts(0, 0, "ESP32CHESS", COL_TITLE);
-    scr_puts(11, 0, "V24", COL_HINT);  /* marcatore build: se non appare,
+    scr_puts(11, 0, "V25", COL_HINT);  /* marcatore build: se non appare,
                                             sulla C64 gira un .prg vecchio */
 
     if (!emptyBoard)
@@ -900,9 +999,9 @@ static void scr_time(u8 x, u8 y, u32 s, u8 color)
 
 static void show_timers(void)
 {
-    scr_puts(0, TIME_YOU_ROW, "YOU", COLOR_WHITE);
+    scr_puts(0, TIME_YOU_ROW, aiVsAi ? "AI1" : "YOU", COLOR_WHITE);
     scr_time(4, TIME_YOU_ROW, player_secs(), COLOR_WHITE);
-    scr_puts(0, TIME_AI_ROW, "AI", COLOR_WHITE);
+    scr_puts(0, TIME_AI_ROW, aiVsAi ? "AI2" : "AI", COLOR_WHITE);
     scr_time(4, TIME_AI_ROW, ai_secs(), COLOR_WHITE);
 }
 
@@ -936,16 +1035,80 @@ static void show_check_note(void)
     else scr_blank(0, CHECK_ROW, PANEL_W, COLOR_BLACK);
 }
 
+/* ---- bilancio materiale (come il menu di CHESS 2026) ---------------- */
+
+/* pezzi rimasti per colore/tipo e materiale totale (u16: anche posizioni
+ * custom con molte donne). Statici: ricalcolati sempre prima dell'uso. */
+static u8  matRem[2][7];
+static u16 matTot[2];
+
+/* per ogni lato le lettere dei pezzi PERSI (P N B R Q); sotto, "bal" con
+ * il saldo in punti (P=1, N/B=3, R=5, Q=9) della riga superiore. Le
+ * etichette seguono i cronometri (TU/AI, AI1/AI2 in AI VS AI). */
+static void show_material(void)
+{
+    static const char pch[7]  = { 0, 'P', 'N', 'B', 'R', 'Q', 0 };
+    static const u8   pval[7] = { 0, 1, 3, 3, 5, 9, 0 };
+    static const u8   pini[7] = { 0, 8, 2, 2, 2, 1, 0 };
+    char buf[13];
+    u8 colTop, colBot, ms, t, k, x, sq, p, n;
+    s8 d;
+    s16 bal;
+
+    memset(matRem, 0, sizeof matRem);
+    matTot[0] = matTot[1] = 0;
+    for (sq = 0; sq < 64; sq++) {
+        p = lboard[(u8)(((7 - (sq >> 3)) << 4) | (sq & 7))];
+        if (p) {
+            matRem[PC(p)][PT(p)]++;
+            matTot[PC(p)] = (u16)(matTot[PC(p)] + pval[PT(p)]);
+        }
+    }
+
+    colTop = aiVsAi ? WHITE : humanColor;
+    colBot = (u8)(1 - colTop);
+
+    for (ms = 0; ms < 2; ms++) {
+        const char *lab;
+        u8 capCol;
+        if (ms) { lab = aiVsAi ? "AI2" : "AI"; capCol = colTop; }
+        else    { lab = aiVsAi ? "AI1" : "TU"; capCol = colBot; }
+        x = 0;
+        while ((buf[x] = lab[x]) != 0) x++;
+        buf[x++] = ':';
+        for (t = 1; t <= 5; t++) {
+            d = (s8)(pini[t] - matRem[capCol][t]);   /* negativo dopo
+                                                        * promozioni */
+            n = (u8)(d > 0 ? d : 0);
+            for (k = 0; k < n && x < 12; k++)
+                buf[x++] = pch[t];
+        }
+        while (x < 12) buf[x++] = ' ';   /* pad, niente scr_blank */
+        buf[x] = 0;
+        scr_puts(0, (u8)(MAT_YOU_ROW + ms), buf,
+                 ms ? COLOR_LIGHTRED : COLOR_YELLOW);
+    }
+
+    /* saldo firmato dalla prospettiva della riga superiore (TU/AI1),
+     * calcolato sul materiale totale (le promozioni contano): sempre col
+     * segno, es "bal +1" / "bal -3" (avanti l'inferiore) */
+    bal = (s16)(colTop == WHITE ? (s16)(matTot[0] - matTot[1])
+                                : (s16)(matTot[1] - matTot[0]));
+    scr_puts(0, MAT_BAL_ROW, "bal", COLOR_WHITE);
+    scr_snum(4, MAT_BAL_ROW, bal, COLOR_WHITE);
+}
+
 static void show_status(void)
 {
     scr_blank(0, VAL_ROW, PANEL_W, COLOR_BLACK);
     scr_puts(0, VAL_ROW, "val", COLOR_WHITE);
-    if (hasAiMove) scr_snum(4, VAL_ROW, aiScore, COLOR_WHITE);
+    if (hasAiMove) {
+        scr_snum(4, VAL_ROW, aiScore, COLOR_WHITE);
+        scr_puts(10, VAL_ROW, "d", COLOR_WHITE);
+        scr_unum(12, VAL_ROW, (unsigned int)aiDepth, COLOR_WHITE);
+    }
 
-    scr_blank(0, DEPTH_ROW, PANEL_W, COLOR_BLACK);
-    scr_puts(0, DEPTH_ROW, "d", COLOR_WHITE);
-    if (hasAiMove) scr_unum(2, DEPTH_ROW, (unsigned int)aiDepth, COLOR_WHITE);
-
+    show_material();
     show_check_note();
 }
 
@@ -1069,12 +1232,24 @@ static void san_of_move(u16 m, char *buf)
 /* scorre sulle ultime 2*HIST_ROWS semimosse                           */
 /* ================================================================== */
 
+/* SAN della semimossa i nell'anello (i = indice assoluto nella partita);
+ * usata anche da undo/resync mentre ricostruiscono la board */
+static void hist_san_set(u16 i, const char *san)
+{
+    memcpy(histSan[i % HIST_SAN_N], san, 8);
+}
+
 static void hist_push(u16 m, const char *san)
 {
-    if (histN >= 400) return;
-    hist[histN] = m;
-    memcpy(histSan[histN], san, 8);
+    hist[(u16)(histN % HIST_SAN_N)] = m;
+    hist_san_set(histN, san);
     histN++;
+}
+
+/* ultima semimossa applicata (0xFF00 se non ce ne sono) */
+static u16 hist_last(void)
+{
+    return histN ? hist[(u16)((histN - 1) % HIST_SAN_N)] : 0;
 }
 
 /* copia clampata: al massimo maxc caratteri di s (SENza garanzia di NUL) */
@@ -1092,9 +1267,9 @@ static void show_history(void)
     u16 npairs, first, pn;
     u8 row, pos, num;
 
-    scr_puts(0, HIST_HEAD, "MOSSE u=undo", COLOR_WHITE);
-    scr_puts(0, HIST_COLROW, "YOU", COLOR_WHITE);
-    scr_puts(7, HIST_COLROW, "AI", COLOR_WHITE);
+    scr_puts(0, HIST_HEAD, aiVsAi ? "MOSSE" : "MOSSE u=undo", COLOR_WHITE);
+    scr_puts(0, HIST_COLROW, aiVsAi ? "AI1" : "YOU", COLOR_WHITE);
+    scr_puts(7, HIST_COLROW, aiVsAi ? "AI2" : "AI", COLOR_WHITE);
     for (row = 0; row < HIST_ROWS; row++)
         scr_blank(0, HIST_ROW + row, PANEL_W, COLOR_BLACK);
 
@@ -1109,15 +1284,15 @@ static void show_history(void)
         if (num >= 10)  line[pos++] = (char)('0' + (num / 10) % 10);
         line[pos++] = (char)('0' + num % 10);
         line[pos++] = '.';
-        pos = line_put(line, pos, histSan[pn * 2], sizeof(line) - 1,
-                       (int)(7 - pos));
+        pos = line_put(line, pos, histSan[(u16)((pn * 2) % HIST_SAN_N)],
+                       sizeof(line) - 1, (int)(7 - pos));
         line[pos] = 0;
         scr_puts(0, HIST_ROW + row, line, COLOR_WHITE);
         if (pn * 2 + 1 < histN) {
             char rb[7];
             u8 k;
-            for (k = 0; k < 6 && histSan[pn * 2 + 1][k]; k++)
-                rb[k] = (char)histSan[pn * 2 + 1][k];
+            for (k = 0; k < 6 && histSan[(u16)((pn * 2 + 1) % HIST_SAN_N)][k]; k++)
+                rb[k] = (char)histSan[(u16)((pn * 2 + 1) % HIST_SAN_N)][k];
             rb[k] = 0;
             scr_puts(7, HIST_ROW + row, rb, COLOR_WHITE);
         }
@@ -1636,6 +1811,16 @@ static int send_move(u16 m) {
  * ogni timeout puo' buttare via il byte che arriva proprio nella finestra
  * tra l'ultimo controllo e lo svuotamento (~30us per poll) ed era la
  * causa di LINK ERROR sporadici a partita avanzata. */
+/* Attende il primo byte di risposta aggiornando il timer dell'AI; usato
+ * quando l'ESP32 puo' impiegarci il tempo del think. Ritorna il byte,
+ * -1 su deadline scaduta.
+ * Usa comm_rx_poll (mai il flush di comm_rx_byte): il flush ripetuto ad
+ * ogni timeout puo' buttare via il byte che arriva proprio nella finestra
+ * tra l'ultimo controllo e lo svuotamento (~30us per poll) ed era la
+ * causa di LINK ERROR sporadici a partita avanzata.
+ * Con rspQ a 1 (AI VS AI) la tastiera viene consumata: 'q' (o '.'/
+ * RUN-STOP) interrompe lo spettacolo e ritorna -2. */
+static u8 rspQ;
 static int wait_rsp(void) {
     u32 deadline = (u32)clock() + MS_TO_JFY(RX_TIMEOUT_CMD);
     u32 lastJfy = (u32)clock();
@@ -1646,6 +1831,10 @@ static int wait_rsp(void) {
     for (;;) {
         r = comm_rx_poll();
         if (r >= 0) return r;
+        if (rspQ && kbhit()) {
+            int c = cgetc();
+            if (c == 'q' || c == 'Q' || c == 3 || c == '.') return -2;
+        }
         if ((u32)clock() != lastJfy) {
             lastJfy = (u32)clock();
             show_timers();
@@ -1774,65 +1963,49 @@ static unsigned char recv_engine_move(void) {
  * Ricostruisce anche la board locale e azzera timer e pannello.
  * Ritorna 0 ok, 1 partita finita subito, 2 errore di link. */
 static unsigned char start_new_game(void) {
-    histN = 0;
+    game_reset_local();
     new_board_local();
-    h1 = h2 = 0xFF;
-    hasAiMove = 0;
-    checkFlag = 0;
-    joyFrom = 0xFF;
-    joyCursor = 0xFF;
-    timers_reset();
     draw_board();
 
     drain_link();
     if (comm_tx_byte(CMD_NEW_GAME) != 0) { link_error(); return 2; }
     (void)wait_ack();
     show_history();
+    show_status();
     if (humanColor != BLACK) return 0;
     return recv_engine_move();
 }
 
-/* Riallinea la UI allo stato vero dell'ESP32 senza buttare la partita:
- * (ri)invia colore e livello (copre anche un reboot dell'ESP32), chiede lo
- * storico mosse (GET_HIST) e ricostruisce la board locale; se dopo il resync
- * tocca al computer lo fa muovere (GO).
- * Ritorna 1 se la partita puo' continuare, 0 su errore di link. */
-static unsigned char resync_board(void) {
+/* Riceve RSP_HIST e ricostruisce board + anello mosse/SAN applicando le
+ * semimosse in streaming (nessun buffer completo: la storia vera sta
+ * nell'ESP32). Usata da resync e undo. Ritorna 1 ok, 0 su errore link. */
+static unsigned char hist_recv(void) {
     u16 n, i, m;
     int b;
 
-    drain_link();
-    if (comm_tx_byte(CMD_SET_COLOR) != 0 ||
-        comm_tx_byte(humanColor) != 0) return 0;
-    (void)wait_ack();
-    if (comm_tx_byte(CMD_SET_LEVEL) != 0 ||
-        comm_tx_byte(level) != 0) return 0;
-    (void)wait_ack();
-    if (comm_tx_byte(CMD_GET_HIST) != 0) return 0;
-
     b = comm_rx_byte(RX_TIMEOUT_BYTE);
-    if (b != RSP_HIST) { link_error(); return 0; }
-    b = comm_rx_byte(RX_TIMEOUT_BYTE); if (b < 0) { link_error(); return 0; }
+    if (b != RSP_HIST) return 0;
+    b = comm_rx_byte(RX_TIMEOUT_BYTE); if (b < 0) return 0;
     n = (u16)b;
-    b = comm_rx_byte(RX_TIMEOUT_BYTE); if (b < 0) { link_error(); return 0; }
+    b = comm_rx_byte(RX_TIMEOUT_BYTE); if (b < 0) return 0;
     n |= (u16)b << 8;
-    if (n > 400) { link_error(); return 0; }
 
     histN = 0;
-    if (exActive != 0xFF) ex_load_local(exActive);
-    else                   new_board_local();
+    if (exActive != 0xFF)      ex_load_local(exActive);
+    else if (customActive)     custom_load_local();
+    else                       new_board_local();
     for (i = 0; i < n; i++) {
-        b = comm_rx_byte(RX_TIMEOUT_BYTE); if (b < 0) { link_error(); return 0; }
+        b = comm_rx_byte(RX_TIMEOUT_BYTE); if (b < 0) return 0;
         m = (u16)b;
-        b = comm_rx_byte(RX_TIMEOUT_BYTE); if (b < 0) { link_error(); return 0; }
+        b = comm_rx_byte(RX_TIMEOUT_BYTE); if (b < 0) return 0;
         m |= (u16)b << 8;
         san_of_move(m, pendSan);      /* board PRIMA della mossa */
         apply_move_local(m);
         hist_push(m, (const char *)pendSan);
     }
     if (histN) {
-        h1 = M_FROM(hist[histN - 1]);
-        h2 = M_TO(hist[histN - 1]);
+        h1 = M_FROM(hist_last());
+        h2 = M_TO(hist_last());
     } else {
         h1 = h2 = 0xFF;
     }
@@ -1841,6 +2014,24 @@ static unsigned char resync_board(void) {
     drawNote = 0;
     joyFrom = 0xFF;
     joyCursor = 0xFF;
+    return 1;
+}
+
+/* Riallinea la UI allo stato vero dell'ESP32 senza buttare la partita:
+ * (ri)invia colore e livello (copre anche un reboot dell'ESP32), chiede lo
+ * storico mosse (GET_HIST) e ricostruisce la board locale; se dopo il resync
+ * tocca al computer lo fa muovere (GO).
+ * Ritorna 1 se la partita puo' continuare, 0 su errore di link. */
+static unsigned char resync_board(void) {
+    drain_link();
+    if (comm_tx_byte(CMD_SET_COLOR) != 0 ||
+        comm_tx_byte(humanColor) != 0) return 0;
+    (void)wait_ack();
+    if (comm_tx_byte(CMD_SET_LEVEL) != 0 ||
+        comm_tx_byte(level) != 0) return 0;
+    (void)wait_ack();
+    if (comm_tx_byte(CMD_GET_HIST) != 0) return 0;
+    if (!hist_recv()) { link_error(); return 0; }
     draw_board();
     show_history();
     show_status();
@@ -1869,11 +2060,6 @@ static unsigned char recover_link(void) {
 
 /* Ritorna 0 ok, 1 se il collegamento e' morto (game_loop torna al menu). */
 static unsigned char do_undo(void) {
-    u16 i;
-    u8 r, f, sq;
-    static u8 before[128];            /* board 0x88 prima dell'undo */
-    u8 oh2 = h2, oFrom = joyFrom, oCur = joyCursor;
-
     if (histN < 2) {
         put_msg("NIENTE UNDO", COLOR_LIGHTRED);
         sfx_error();
@@ -1883,36 +2069,14 @@ static unsigned char do_undo(void) {
         return recover_link() ? 0 : 1;
     (void)wait_ack();
 
-    memcpy(before, lboard, sizeof(lboard));
+    /* la board ricostruita e' quella vera dell'ESP32: chiede lo storico e
+     * riapplica le semimosse in streaming (niente replay locale) */
+    if (comm_tx_byte(CMD_GET_HIST) != 0)
+        return recover_link() ? 0 : 1;
+    if (!hist_recv())
+        return recover_link() ? 0 : 1;
 
-    histN -= 2;
-    if (exActive != 0xFF) ex_load_local(exActive);
-    else                   new_board_local();
-    for (i = 0; i < histN; i++) apply_move_local(hist[i]);
-    if (histN) {
-        h1 = M_FROM(hist[histN - 1]);
-        h2 = M_TO(hist[histN - 1]);
-    } else {
-        h1 = h2 = 0xFF;
-    }
-    hasAiMove = 0;
-    checkFlag = 0;
-    drawNote = 0;
-    joyFrom = 0xFF;
-    joyCursor = 0xFF;
-
-    /* ridisegno solo delle case toccate dall'undo: pezzi spostati o
-     * catturati (arrocco ed en passant compresi, la differenza board/board
-     * li copre) piu' le evidenziazioni spostate (vecchia e nuova ultima
-     * mossa, selezione del giocatore, cursore joystick) */
-    for (r = 0; r < 8; r++) {
-        for (f = 0; f < 8; f++) {
-            sq = (u8)((r << 4) | f);
-            if (before[sq] != lboard[sq] || sq == oh2 || sq == h2 ||
-                sq == oFrom || sq == oCur)
-                draw_square(sq);
-        }
-    }
+    draw_board();
     show_history();
     show_status();
     show_timers();
@@ -2067,6 +2231,7 @@ static u8 replay_loop(u8 idx)
     draw_board();
     fame_show_name(idx);
     show_history();
+    show_material();
 
     drain_link();
     if (comm_tx_byte(CMD_FAME_LOAD) != 0 || comm_tx_byte(idx) != 0) {
@@ -2104,6 +2269,7 @@ static u8 replay_loop(u8 idx)
                 checkFlag = (u8)(f & F_CHECK);
                 drawNote = (u8)((f & F_DRAW50) ? 1 : (f & F_DRAWREP) ? 2 : 0);
                 show_check_note();
+                show_material();
                 if (checkFlag) sfx_check();
                 k++;
             } else if (b == RSP_GAME_OVER) {
@@ -2124,7 +2290,7 @@ static u8 replay_loop(u8 idx)
             u8 rn = 0;
             u8 lastFlags = 0;
 
-            mLast = hist[k - 1];
+            mLast = hist[(u16)((k - 1) % HIST_SAN_N)];   /* anello: resta dentro la finestra */
             if (comm_tx_byte(CMD_FAME_LOAD) != 0 || comm_tx_byte(idx) != 0) {
                 link_error(); return 2;
             }
@@ -2180,6 +2346,7 @@ static u8 replay_loop(u8 idx)
             }
             for (i = 0; i < rn; i++) draw_square(redraw[i]);
             show_history();
+            show_material();
             show_check_note();
             k--;
         }
@@ -2257,18 +2424,12 @@ static u8 ask_exercises(void)
  * 0 ok, 1 partita finita subito, 2 errore di link. */
 static unsigned char start_exercise(u8 idx)
 {
-    histN = 0;
+    game_reset_local();
     ex_load_local(idx);
-    h1 = h2 = 0xFF;
-    hasAiMove = 0;
-    checkFlag = 0;
-    drawNote = 0;
-    joyFrom = 0xFF;
-    joyCursor = 0xFF;
-    timers_reset();
     flip = (humanColor == BLACK) ? 1 : 0;
     draw_board();
     show_history();
+    show_status();
 
     drain_link();
     if (comm_tx_byte(CMD_EX_LOAD) != 0 || comm_tx_byte(idx) != 0) {
@@ -2332,17 +2493,11 @@ static unsigned char start_960_game(void)
 {
     u8 i;
 
-    histN = 0;
+    game_reset_local();
     new_board_local();
-    h1 = h2 = 0xFF;
-    hasAiMove = 0;
-    checkFlag = 0;
-    drawNote = 0;
-    joyFrom = 0xFF;
-    joyCursor = 0xFF;
-    timers_reset();
     draw_board();
     show_history();
+    show_status();
 
     drain_link();
     if (comm_tx_byte(CMD_SET_COLOR) != 0 || comm_tx_byte(humanColor) != 0 ||
@@ -2377,6 +2532,235 @@ static void show_credits(void)
         } else {
             u8 e = joy_poll();
             if (e & (JB_FIRE | JB_LEFT | JB_RIGHT)) return;
+        }
+    }
+}
+
+/* ================================================================== */
+/* AI VS AI (da CHESS 2026): il motore gioca contro se stesso           */
+/* ================================================================== */
+
+/* i livelli delle due AI si scelgono con ask_level_t ("LIVELLO AI1",
+ * "LIVELLO AI2"); qui c'e' solo l'avvio e il loop di gioco */
+
+/* reset comune dello stato UI all'avvio di una partita (la board la
+ * installa il chiamante: standard, 960, esercizio o custom) */
+static void game_reset_local(void)
+{
+    histN = 0;
+    h1 = h2 = 0xFF;
+    hasAiMove = 0;
+    checkFlag = 0;
+    drawNote = 0;
+    joyFrom = 0xFF;
+    joyCursor = 0xFF;
+    timers_reset();
+}
+
+/* prepara la UI per una partita fra due AI (posizione standard o custom) */
+static void aia_setup_local(void)
+{
+    game_reset_local();
+    if (customActive) custom_load_local();
+    else              new_board_local();
+    draw_board();
+    show_history();
+    show_status();
+}
+
+/* il motore (che non ha un lato umano: SET_COLOR 2) muove sempre al GO:
+ * prima di ogni GO si imposta il livello del lato al tratto (AI1 bianco,
+ * AI2 nero). Q interrompe (senza QUIT: durante il think il C64 resterebbe
+ * in attesa dell'ack di tx; la prossima partita fa drain e NEW_GAME). */
+static void aia_loop(void)
+{
+    u8 reason, winner, rc;
+    int r;
+
+    for (;;) {
+        seg_open((u8)(lside == WHITE ? SEG_PLAYER : SEG_AI));
+        if (comm_tx_byte(CMD_SET_LEVEL) != 0 ||
+            comm_tx_byte((u8)(lside == WHITE ? ai1Level : ai2Level)) != 0) {
+            link_error(); return;
+        }
+        (void)wait_ack();
+        if (comm_tx_byte(CMD_GO) != 0) { link_error(); return; }
+
+        rspQ = 1;
+        r = wait_rsp();
+        rspQ = 0;
+        if (r == -2) return;               /* Q: menu */
+        if (r < 0) { link_error(); return; }
+        scr_blank(0, PROMPT_ROW, PANEL_W, COLOR_BLACK);
+
+        if (r == RSP_BEST_MOVE) {
+            rc = recv_best_payload();
+            if (rc == 1) return;           /* finita: Q premuto sul risultato */
+            if (rc == 2) { link_error(); return; }
+        } else if (r == RSP_GAME_OVER) {
+            if (!read_over_tail(&reason, &winner)) return;
+            show_game_over(reason, winner);
+            return;
+        } else {
+            link_error(); return;
+        }
+    }
+}
+
+/* partita AI VS AI da posizione standard */
+static void ai_vs_ai_game(void)
+{
+    aiVsAi = 1;
+    exActive = 0xFF;
+    customActive = 0;
+    start960[0] = 0;
+    flip = 0;
+
+    aia_setup_local();
+    drain_link();
+    if (comm_tx_byte(CMD_SET_COLOR) != 0 || comm_tx_byte(2) != 0 ||
+        comm_tx_byte(CMD_SET_LEVEL) != 0 || comm_tx_byte(ai1Level) != 0) {
+        link_error(); return;
+    }
+    (void)wait_ack();
+    (void)wait_ack();
+    if (comm_tx_byte(CMD_NEW_GAME) != 0) { link_error(); return; }
+    (void)wait_ack();
+    aia_loop();
+}
+
+/* ================================================================== */
+/* CUSTOM: editor di posizione (da CHESS 2026)                          */
+/* ================================================================== */
+
+static const u8 custCycle[13] = {
+    0,
+    MAKE_PIECE(PAWN, WHITE), MAKE_PIECE(KNIGHT, WHITE),
+    MAKE_PIECE(BISHOP, WHITE), MAKE_PIECE(ROOK, WHITE),
+    MAKE_PIECE(QUEEN, WHITE), MAKE_PIECE(KING, WHITE),
+    MAKE_PIECE(PAWN, BLACK), MAKE_PIECE(KNIGHT, BLACK),
+    MAKE_PIECE(BISHOP, BLACK), MAKE_PIECE(ROOK, BLACK),
+    MAKE_PIECE(QUEEN, BLACK), MAKE_PIECE(KING, BLACK)
+};
+
+/* schermo dell'editor: scacchiera (cursore ciano) + pannello istruzioni.
+ * S = avvia umano vs AI, A = avvia AI vs AI. */
+static void custom_draw(u8 stm)
+{
+    draw_board();
+    scr_puts(0, 2, "CUSTOM", COL_TITLE);
+    scr_puts(0, 4, "JOY: MUOVI", COLOR_WHITE);
+    scr_puts(0, 5, "FIRE: PEZZO", COLOR_WHITE);
+    scr_puts(0, 6, "C: SVUOTA", COLOR_WHITE);
+    scr_puts(0, 7, stm ? "T: TRATTO NERO" : "T: TRATTO BIANCO", COLOR_WHITE);
+    scr_puts(0, 8, "S: START", COLOR_WHITE);
+    scr_puts(0, 9, "A: AI VS AI", COLOR_WHITE);
+    scr_puts(0, 10, "Q: INDIETRO", COLOR_WHITE);
+}
+
+/* editor: FIRE scorre il pezzo sulla casa (cursore ciano), C svuota,
+ * T cambia il tratto, S avvia (umano vs AI), A avvia (AI vs AI), Q
+ * indietro. Ritorna 0 = annullato, 1 = umano vs ai, 2 = ai vs ai
+ * (posizione validata dall'ESP32 in customBoard/customSide). */
+static u8 custom_menu(void)
+{
+    u8 cur = 0x14;                /* e2 */
+    u8 stm = WHITE;
+    u8 e, i;
+
+    customActive = 0;
+    memset(lboard, 0, sizeof(lboard));
+    lside = stm;
+    lep = -1;
+    h1 = h2 = 0xFF;
+    joyFrom = 0xFF;
+    joyCursor = cur;
+    flip = 0;
+    custom_draw(stm);
+
+    for (;;) {
+        if (kbhit()) {
+            int c = cgetc();
+            if (c == 'q' || c == 'Q' || c == 3 || c == '.') {
+                joyCursor = 0xFF;
+                return 0;
+            }
+            if (c == 'c' || c == 'C') e = 0x40;
+            else if (c == 't' || c == 'T') e = 0x80;
+            else if (c == 's' || c == 'S') e = 0x20;
+            else if (c == 'a' || c == 'A') e = 0x41;
+            else if (c == 0x11) e = JB_DOWN;
+            else if (c == 0x91) e = JB_UP;
+            else if (c == 0x1D) e = JB_RIGHT;
+            else if (c == 0x9D) e = JB_LEFT;
+            else if (c == 13 || c == 10 || c == ' ') e = JB_FIRE;
+            else continue;
+        } else {
+            e = joy_poll();
+            if (!e) continue;
+        }
+        if (e == 0x40) {               /* C: svuota */
+            sfx_move(0);
+            memset(lboard, 0, sizeof(lboard));
+            custom_draw(stm);
+            continue;
+        }
+        if (e == 0x80) {               /* T: tratto */
+            sfx_menu();
+            stm ^= 1;
+            lside = stm;
+            custom_draw(stm);
+            continue;
+        }
+        if (e == 0x20 || e == 0x41) {  /* S: umano vs AI, A: AI vs AI */
+            u8 sm;
+            int r;
+            sfx_move(0);
+            sm = (u8)(e == 0x41 ? 2 : 1);
+            for (i = 0; i < 64; i++)
+                customBoard[i] = lboard[(u8)(((7 - (i >> 3)) << 4) | (i & 7))];
+            customSide = stm;
+            /* la posizione va convalidata dall'ESP32 (esattamente i due
+             * re, re del lato non di turno non in presa): ACK o errore */
+            drain_link();
+            if (comm_tx_byte(CMD_CUSTOM_LOAD) != 0) { link_error(); return 0; }
+            for (i = 0; i < 64; i++)
+                if (comm_tx_byte(customBoard[i]) != 0) { link_error(); return 0; }
+            if (comm_tx_byte(customSide) != 0) { link_error(); return 0; }
+            r = comm_rx_byte(RX_TIMEOUT_CMD);
+            if (r < 0) { link_error(); return 0; }
+            if (r != RSP_ACK) {
+                sfx_error();
+                scr_puts(0, 23, r == RSP_ERR_KINGS ? "SERVONO 2 RE"
+                                                   : "RE IN SCACCO",
+                         COLOR_LIGHTRED);
+                continue;
+            }
+            joyCursor = 0xFF;
+            customActive = 1;
+            return sm;
+        }
+        if (e & JB_FIRE) {             /* pezzo successivo sulla casa */
+            u8 nxt;
+            for (i = 0; i < 13 && custCycle[i] != lboard[cur]; i++) ;
+            nxt = (u8)((i + 1) % 13);
+            lboard[cur] = custCycle[nxt];
+            sfx_menu();
+            draw_square(cur);
+            continue;
+        }
+        {
+            u8 old = cur;
+            if ((e & JB_UP)    && (cur >> 4) < 7) cur = (u8)(cur + 0x10);
+            if ((e & JB_DOWN)  && (cur >> 4) > 0) cur = (u8)(cur - 0x10);
+            if ((e & JB_LEFT)  && (cur & 7) > 0)  cur = (u8)(cur - 1);
+            if ((e & JB_RIGHT) && (cur & 7) < 7)  cur = (u8)(cur + 1);
+            if (cur != old) {
+                joyCursor = cur;
+                sfx_menu();
+                draw_square(old);
+                draw_square(cur);
+            }
         }
     }
 }
@@ -2497,18 +2881,25 @@ static void lv_draw(u8 i, u8 selected)
               selected ? COLOR_YELLOW : COLOR_WHITE);
 }
 
-static u8 ask_level(void)
+/* scelta livello (usata anche per i livelli delle due AI): titolo
+ * parametrico; ritorna 0xFF se l'utente esce con '.'/RUN-STOP */
+static u8 ask_level_t(const char *title)
 {
     static const u8 ys[4] = { 4, 5, 6, 7 };
     u8 sel = level, i;
 
     menu_clear();
-    scr_puts(0, 2, "LIVELLO", COL_TITLE);
+    scr_puts(0, 2, title, COL_TITLE);
     for (i = 0; i < 4; i++)
         lv_draw(i, 0);
-    while (menu_nav(4, ys, &sel, lv_draw) != MENU_SEL) {}
-    return sel;
+    for (;;) {
+        u8 r = menu_nav(4, ys, &sel, lv_draw);
+        if (r == MENU_SEL) return sel;
+        if (r == MENU_BACK) return 0xFF;
+    }
 }
+
+#define ask_level() ask_level_t("LIVELLO")
 
 static void cl_draw(u8 i, u8 selected)
 {
@@ -2530,14 +2921,18 @@ static u8 ask_color(void)
     return sel;
 }
 
-/* menu principale nel pannello (max 13 colonne): 5 voci */
+/* menu principale nel pannello (max 13 colonne): 8 voci; la voce dello
+ * stile pezzi mostra lo stato corrente (HIRES/MULTICOLOR) */
 static void main_draw(u8 i, u8 selected)
 {
-    static const char * const items[5] = {
-        "FAMOSE", "GIOCA", "SCACCHI 960", "ESERCIZI", "CREDITS"
+    static const char * const items[8] = {
+        "FAMOSE", "GIOCA", "SCACCHI 960", "ESERCIZI",
+        "AI VS AI", "CUSTOM", "HIRES", "CREDITS"
     };
+    const char *txt = items[i];
 
-    menu_item((u8)(3 + 2 * i), selected, items[i],
+    if (i == 6) txt = mcMode ? "MULTICOLOR" : "HIRES";
+    menu_item((u8)(3 + 2 * i), selected, txt,
               selected ? COLOR_YELLOW : COLOR_WHITE);
 }
 
@@ -2550,7 +2945,7 @@ static void show_menu_screen(void)
     emptyBoard = 0;
     {
         u8 i;
-        for (i = 0; i < 5; i++) main_draw(i, 0);
+        for (i = 0; i < 8; i++) main_draw(i, 0);
     }
 }
 
@@ -2558,7 +2953,7 @@ static void show_menu_screen(void)
 
 int main(void)
 {
-    static const u8 mainYs[5] = { 3, 5, 7, 9, 11 };
+    static const u8 mainYs[8] = { 3, 5, 7, 9, 11, 13, 15, 17 };
     u8 rc, first, menuSel;
 
     POKE(0xD020, COLOR_BLACK);               /* bordo */
@@ -2590,13 +2985,15 @@ int main(void)
     for (;;) {
         u8 choice;
 
+        aiVsAi = 0;             /* resta 1 solo dentro ai_vs_ai_game/custom */
         if (!first) show_menu_screen();
         first = 0;
 
-        while (menu_nav(5, mainYs, &menuSel, main_draw) != MENU_SEL) {}
+            while (menu_nav(8, mainYs, &menuSel, main_draw) != MENU_SEL) {}
         choice = menuSel;
 
         if (choice != 2) start960[0] = 0;      /* 960 solo con la voce dedicata */
+        if (choice != 5) customActive = 0;     /* custom solo con la voce dedicata */
 
         if (choice == 0) {                     /* partite famose */
             u8 idx = ask_fame();
@@ -2643,7 +3040,65 @@ int main(void)
             continue;
         }
 
-        if (choice == 4) {                     /* credits */
+        if (choice == 4) {                     /* AI VS AI */
+            u8 l1 = ask_level_t("LIVELLO AI1");
+            if (l1 == 0xFF) continue;
+            ai1Level = l1;
+            l1 = ask_level_t("LIVELLO AI2");
+            if (l1 == 0xFF) continue;
+            ai2Level = l1;
+            ai_vs_ai_game();
+            continue;
+        }
+
+        if (choice == 5) {                     /* posizione custom */
+            u8 cm;
+            exActive = 0xFF;
+            level = ask_level();
+            cm = custom_menu();
+            if (cm == 0) continue;
+            if (cm == 2) {                     /* AI VS AI dalla posizione custom */
+                aiVsAi = 1;
+                flip = 0;
+                aia_setup_local();
+                drain_link();
+                if (comm_tx_byte(CMD_SET_COLOR) != 0 ||
+                    comm_tx_byte(2) != 0) { link_error(); continue; }
+                (void)wait_ack();
+                aia_loop();
+                continue;
+            }
+            /* umano vs AI: l'umano gioca il lato al tratto */
+            aiVsAi = 0;
+            humanColor = customSide;
+            flip = (u8)(humanColor == BLACK);
+            game_reset_local();
+            custom_load_local();
+            draw_board();
+            show_history();
+            show_status();
+            if (comm_tx_byte(CMD_SET_COLOR) != 0 ||
+                comm_tx_byte(humanColor) != 0 ||
+                comm_tx_byte(CMD_SET_LEVEL) != 0 ||
+                comm_tx_byte(level) != 0) {
+                link_error();
+                continue;
+            }
+            (void)wait_ack();
+            (void)wait_ack();
+            (void)game_loop();    /* game over, Q o link morto: menu */
+            continue;
+        }
+
+        if (choice == 6) {                     /* HIRES <-> MULTICOLOR */
+            sfx_move(0);
+            mcMode ^= 1;
+            style_apply();
+            show_menu_screen();                /* ridisegna col nuovo stile */
+            continue;
+        }
+
+        if (choice == 7) {                     /* credits */
             show_credits();
             continue;
         }

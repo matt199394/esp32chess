@@ -334,6 +334,13 @@ static uint8_t endActive = 0xFF;
 static uint8_t pos960[8];
 static uint8_t has960 = 0;
 
+/* Posizione custom (editor pezzi del C64): la board di partenza resta in
+ * RAM dell'ESP32 finche' NEW_GAME/QUIT non la azzerano, cosi' UNDO e resync
+ * la ricaricano (la memoria dell'ESP32 tiene quello che il C64 non puo'). */
+static uint8_t customBoard[64];
+static uint8_t customSide = 0;
+static uint8_t hasCustom = 0;
+
 static uint8_t levelDepth(uint8_t lv) {
   switch (lv) {
     case LEVEL_EASY:   return 2;
@@ -450,13 +457,16 @@ static void handleNewGame(void) {
   gameHistN = 0;
   endActive = 0xFF;
   has960 = 0;
+  hasCustom = 0;
   linkWriteByte(RSP_ACK);
   if (humanColor == BLACK) sendBestMove();   /* il computer (bianco) apre */
 }
 
 static void handleSetColor(void) {
   int c = linkReadByte(2000);
-  if (c >= 0) humanColor = (uint8_t)(c & 1);
+  /* 2 = nessun lato umano (AI vs AI): handleGo muove sempre per chi ha
+   * il tratto, il C64 guida i due motori alternando SET_LEVEL + GO. */
+  if (c >= 0) humanColor = (c == 2) ? 0xFF : (uint8_t)(c & 1);
   linkWriteByte(RSP_ACK);
 }
 
@@ -653,14 +663,95 @@ static void handle960Load(void) {
   if (humanColor == BLACK) sendBestMove();   /* il computer (bianco) apre */
 }
 
+/* ---- posizione custom: installazione e ricarica ---- */
+
+/* Installa customBoard (a8..h1, MAKE_PIECE, 0 = vuota) come partita in
+ * corso. new_game() prima di tutto reimposta la maschera standard di
+ * arrocco; i diritti tornano solo se re e torri stanno nelle case di
+ * casa standard (come setup_custom_pos di chess2026). */
+static void load_custom(void) {
+  u8 i, sq;
+
+  new_game();
+  for (i = 0; i < 128; i++) board[i] = 0;
+  for (i = 0; i < 64; i++) {
+    u8 p = customBoard[i];
+    if (p) board[(u8)(((7 - (i >> 3)) << 4) | (i & 7))] = p;
+  }
+  side = customSide;
+  castle = 0;
+  if (board[4] == MAKE_PIECE(KING, WHITE)) {
+    if (board[7]   == MAKE_PIECE(ROOK, WHITE)) castle |= C_WK;
+    if (board[0]   == MAKE_PIECE(ROOK, WHITE)) castle |= C_WQ;
+  }
+  if (board[116] == MAKE_PIECE(KING, BLACK)) {
+    if (board[119] == MAKE_PIECE(ROOK, BLACK)) castle |= C_BK;
+    if (board[112] == MAKE_PIECE(ROOK, BLACK)) castle |= C_BQ;
+  }
+  epSq = -1;
+  halfmove = 0;
+  for (sq = 0; sq < 128; sq++) {
+    if (sq & 0x88) continue;
+    if (PT(board[sq]) == KING) kingSq[PC(board[sq])] = sq;
+  }
+  refresh_eval();
+  compute_key();
+  reset_history();
+  gameHistN = 0;
+  endActive = 0xFF;
+  has960 = 0;
+}
+
+/* CMD_CUSTOM_LOAD: 64 byte board (a8..h1) + lato al tratto. Tutti i 65
+ * byte vengono comunque consumati (fermarsi prima lascerebbe byte nel
+ * flusso, letti poi come comandi). Convalida: esattamente un re per
+ * lato e re del lato non di turno non in presa; poi ACK, oppure
+ * RSP_ERR_KINGS / RSP_ERR_CHECK. La posizione resta in RAM: UNDO e
+ * resync la ricaricano finche' NEW_GAME/QUIT non la azzerano. */
+static void handleCustomLoad(void) {
+  uint8_t b[65];
+  u8 i, nW = 0, nB = 0, stm = 0, ok = 1;
+
+  for (i = 0; i < 65; i++) {
+    int v = linkReadByte(2000);
+    if (v < 0) { ok = 0; v = 0; }
+    b[i] = (uint8_t)v;
+  }
+  if (b[64] <= 1) stm = b[64]; else ok = 0;
+  if (ok) {
+    for (i = 0; i < 64; i++) {
+      if (!b[i]) continue;
+      if (b[i] == MAKE_PIECE(KING, WHITE)) nW++;
+      else if (b[i] == MAKE_PIECE(KING, BLACK)) nB++;
+      else if (PT(b[i]) > KING) ok = 0;
+    }
+  }
+  if (!ok) { linkWriteByte(RSP_ILLEGAL); return; }
+  if (nW != 1 || nB != 1) { linkWriteByte(RSP_ERR_KINGS); return; }
+
+  for (i = 0; i < 64; i++) customBoard[i] = b[i];
+  customSide = stm;
+  load_custom();
+  if (in_check_of((u8)(stm ^ 1))) {    /* illegale: chi non muove e' in scacco */
+    hasCustom = 0;
+    new_game();
+    linkWriteByte(RSP_ERR_CHECK);
+    return;
+  }
+  hasCustom = 1;
+  linkWriteByte(RSP_ACK);
+}
+
 /* UNDO: ricostruisce la partita dall'inizio riapplicando tutte le mosse
  * tranne le ultime due. Semplice e corretto (niente undo incrementale).
- * In un finale si riparte dalla posizione del finale, non dal nuovo_game. */
+ * In un finale/esercizio si riparte dalla sua posizione, in una posizione
+ * custom dalla board custom, non dal nuovo_game. */
 static void handleUndo(void) {
   if (gameHistN >= 2) {
     u16 keep = (u16)(gameHistN - 2);
     u16 i;
     if (endActive != 0xFF) load_endgame(endActive);
+    else if (hasCustom)    load_custom();
     else if (has960)       load_960(pos960);
     else                   new_game();
     gameHistN = 0;
@@ -674,6 +765,7 @@ static void handleQuit(void) {
   gameHistN = 0;
   endActive = 0xFF;
   has960 = 0;
+  hasCustom = 0;
   linkWriteByte(RSP_ACK);
 }
 
@@ -764,6 +856,7 @@ static void dispatch(uint8_t cmd) {
     case CMD_END_LOAD:  handleEndLoad();  break;
     case CMD_EX_LOAD:   handleExLoad();   break;
     case CMD_960_LOAD:  handle960Load();  break;
+    case CMD_CUSTOM_LOAD: handleCustomLoad(); break;
     default: break;                       /* comando ignoto: ignora */
   }
 }

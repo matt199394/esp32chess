@@ -126,7 +126,7 @@ Tutti i comandi sono **1 byte + eventuali parametri**; tutte le risposte sono
 | Comando | Codice | Parametri | Significato |
 |---|---|---|---|
 | `NEW_GAME`  | `0x4E` 'N' | — | nuova partita da posizione iniziale |
-| `SET_COLOR` | `0x43` 'C' | 1 byte: 0 bianco, 1 nero | lato dell'umano |
+| `SET_COLOR` | `0x43` 'C' | 1 byte: 0 bianco, 1 nero, 2 nessun lato umano | lato dell'umano; con 2 (AI vs AI) `GO` muove sempre per chi ha il tratto e il C64 guida i due motori alternando `SET_LEVEL` + `GO` |
 | `SET_LEVEL` | `0x4C` 'L' | 1 byte: 0..3 | difficoltà |
 | `MOVE`      | `0x4D` 'M' | 2 byte: mossa lo, hi | mossa dell'umano |
 | `UNDO`      | `0x55` 'U' | — | ritira la coppia di mosse |
@@ -138,6 +138,7 @@ Tutti i comandi sono **1 byte + eventuali parametri**; tutte le risposte sono
 | `END_LOAD`  | `0x53` 'S' | 1 byte: indice finale (0..6) | carica la posizione del finale: `ACK`. L'umano gioca il lato che vince (impostato dall'ESP32); se dopo il carico tocca al motore (difensore) la UI manda `GO` |
 | `EX_LOAD`   | `0x58` 'X' | 1 byte: indice esercizio (0..49) | carica la posizione dell'esercizio: `ACK`. L'umano gioca il lato che risolve (impostato dall'ESP32); se dopo il carico tocca al motore (difensore) la UI manda `GO`. L'indice finisce in `endActive`: `UNDO` e resync ricaricano da qui. `END_LOAD` resta valido (compatibilit\u00e0) |
 | `960_LOAD`  | `0x39` '9' | 8 byte: tipo pezzo (2..6) della traversa bianca a1..h1 | carica una posizione Chess960 (la nera è la specchiata a8..h8): `ACK` se il layout è valido (un re strettamente fra le due torri, una donna, due torri, due cavalli, due alfieri su colori opposti), altrimenti `ILLEGAL` (gli 8 byte vengono comunque consumati). Se dopo il carico tocca al motore (umano nero) l'ESP32 apre con `BEST_MOVE` |
+| `CUSTOM_LOAD` | `0x57` 'W' | 64 byte: posizione completa a8..h1 (byte pezzo `MAKE_PIECE`, 0 = vuota) + 1 byte: lato al tratto (0/1) | carica una posizione creata nell'editor del C64: `ACK` se valida (esattamente un re per lato, re del lato non di turno non in presa), altrimenti `ERR_KINGS` / `ERR_CHECK` (i 65 byte vengono comunque consumati). Diritti di arrocco solo se re e torri sono nelle case di casa standard. La posizione resta nella RAM dell'ESP32: `UNDO` e resync la ricaricano finché `NEW_GAME`/`QUIT` non la azzerano |
 
 ### ESP32 → C64
 
@@ -149,6 +150,8 @@ Tutti i comandi sono **1 byte + eventuali parametri**; tutte le risposte sono
 | `0x03` | `GAME_OVER` | reason (u8), winner (u8) | fine partita |
 | `0x04` | `HIST`      | n lo, n hi, poi n mosse (lo, hi) | storico completo della partita |
 | `0x05` | `MOVED`     | flags (u8) | mossa dell'umano accettata; flag = scacco dato + patte reclamabili. Inviato subito dopo `MOVE`, prima del think; segue `BEST_MOVE` o `GAME_OVER`. Nel replay delle famose il payload è flags + mossa lo + mossa hi |
+| `0x06` | `ERR_KINGS` | — | `CUSTOM_LOAD` rifiutata: re mancanti o duplicati |
+| `0x07` | `ERR_CHECK` | — | `CUSTOM_LOAD` rifiutata: il re del lato non di turno è in presa (posizione illegale) |
 
 ### Codifica mossa (16 bit, identica su entrambi i lati)
 
@@ -236,6 +239,25 @@ e `c64/endgames.h`, generate e validate da `tools/endgames2h.c` da
 partenza): l'indice del finale attivo vive su entrambi i lati e viene
 azzerato da `NEW_GAME`, `QUIT` e `FAME_LOAD`.
 
+## Posizioni custom (editor del C64)
+
+Il menu CUSTOM del C64 apre un editor 8x8 (fire cicla il pezzo, C pulisce
+la casa, T cambia il lato al tratto, S avvia contro l'AI, A avvia AI vs AI):
+
+1. il C64 manda `CUSTOM_LOAD` + 64 byte di board (a8..h1, byte pezzo
+   `MAKE_PIECE`, 0 = vuota) + lato al tratto: l'ESP32 convalida (esattamente
+   un re per lato, re del lato non di turno non in presa) e installa la
+   partita, poi risponde `ACK`, `ERR_KINGS` o `ERR_CHECK`;
+2. se l'avvio e' "contro l'AI" il C64 manda `SET_COLOR` (lato scelto
+   nell'editor), `SET_LEVEL` e, se tocca al motore, `GO`; se l'avvio e'
+   "AI vs AI" manda `SET_COLOR 2` e poi alterna `SET_LEVEL` (livello del
+   lato al tratto) + `GO` fino alla fine partita o a Q;
+3. da qui la partita segue il flusso normale (`MOVE`/`UNDO`/resync).
+
+La posizione di partenza custom vive nella RAM dell'ESP32 (`customBoard`):
+`UNDO` e resync la ricaricano (la memoria dell'ESP32 tiene quello che il
+C64 non puo'). Viene azzerata da `NEW_GAME` e `QUIT`.
+
 ## Esercizi
 
 I 50 esercizi (mati in 1/2 e tecniche su finali) sono in flash su entrambi
@@ -259,9 +281,12 @@ attivo vive su entrambi i lati e viene azzerato da `NEW_GAME`, `QUIT` e
 ## Flusso di una partita
 
 1. Il C64 manda `SET_COLOR`, `SET_LEVEL`, `NEW_GAME` (ognuno con `ACK`).
-2. Se l'umano è **nero**, l'ESP32 risponde subito con `BEST_MOVE` (il computer
+2. In modalità **AI vs AI** (`SET_COLOR 2`) il C64 guida i due motori:
+   prima di ogni semimossa manda `SET_LEVEL` (livello di chi ha il tratto)
+   e `GO`, e consuma la `BEST_MOVE`, finché `GAME_OVER` o Q.
+4. Se l'umano è **nero**, l'ESP32 risponde subito con `BEST_MOVE` (il computer
    bianco apre); altrimenti tocca all'umano.
-3. Ad ogni `MOVE` dell'umano l'ESP32 risponde:
+5. Ad ogni `MOVE` dell'umano l'ESP32 risponde:
    - `ILLEGAL` → l'umano ripete;
    - `MOVED` (scacco dato e/o patta reclamabile) subito dopo l'accettazione,
      poi `GAME_OVER` (l'umano ha chiuso la partita: matto/stallo/patta) o
