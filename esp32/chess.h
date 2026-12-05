@@ -94,15 +94,19 @@ extern u8  board[128];
 extern u8  side;          /* 0 = bianco, 1 = nero */
 extern u8  castle;
 extern s8  epSq;          /* -1 oppure casa 0x88 */
-extern u8  halfmove;      /* semimosse dall'ultima irrversibile */
+extern u16 halfmove;      /* semimosse dall'ultima mossa irreversibile:
+                           * u16 perche' la chiusura automatica e' a 300 */
 extern u8  kingSq[2];
 extern u16 posKey;
-extern u8  gamePly;       /* indice in keyHist della posizione corrente */
+extern u16 gamePly;       /* indice in keyHist della posizione corrente */
 extern u16 keyHist[MAXKEYS];
 extern u32 nodes;         /* nodi visitati dall'ultima think() */
 extern u8  quiesceMax;    /* profondita' massima della quiescenza (0 = off) */
 extern u8  thinkSeconds;  /* limite di tempo per think() (0 = nessuno) */
 extern u8  thinkDepth;    /* ultima profondita' completata da think() */
+extern u8  blindDraws;    /* 1 = ricerca senza il taglio delle 100 halfmove
+                           * (la ripetizione resta a punteggio 0: chi vince
+                           * la evita, chi perde la cerca) */
 
 /* valutazione (centipedoni) usata dalla ricerca */
 #define EVAL_INF  30000
@@ -110,6 +114,10 @@ extern u8  thinkDepth;    /* ultima profondita' completata da think() */
 
 void init_engine(void);      /* da chiamare una volta: tabelle zobrist/PST */
 void new_game(void);
+void setup_castling(u8 wq, u8 wk, u8 bq, u8 bk); /* case di partenza di re e
+                                                  * torri: abilita l'arrocco
+                                                  * (960: file non standard) */
+u16  castle_normalize(u16 m);  /* re +/-2 -> re-prende-torre (input UI) */
 void reset_history(void);
 void compute_key(void);
 void refresh_eval(void);
@@ -120,7 +128,9 @@ void pop_move(u16 m);                     /* annulla push_move */
 void commit_move(u16 m);                  /* push_move + avanza la partita */
 u8   legal_moves(u16 *list);
 u8   has_legal_moves(void);
+u8   mate_in_one(void);       /* chi muove puo' dare matto in 1 mossa */
 u8   in_check(void);
+u8   in_check_of(u8 c);   /* il re del colore c e' sotto scacco */
 
 s16  evaluate(void);                      /* dal punto di vista di chi muove */
 u16  think(u8 maxDepth, u32 maxNodes, s16 *score);

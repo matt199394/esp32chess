@@ -17,10 +17,10 @@ u8  board[128];
 u8  side;
 u8  castle;
 s8  epSq;
-u8  halfmove;
+u16 halfmove;
 u8  kingSq[2];
 u16 posKey;
-u8  gamePly;
+u16 gamePly;
 u16 keyHist[MAXKEYS];
 u32 nodes;
 
@@ -36,10 +36,12 @@ typedef struct {
     u8  moved;
     u8  castle;
     s8  ep;
-    u8  halfmove;
+    u16 halfmove;
     u8  rookFrom;
     u8  rookTo;
+    u8  kingTo;        /* arrocco: casa finale del re (960) */
     u16 key;
+    u16 pawnKey;
 } Undo;
 
 static Undo undos[MAXSEARCH];
@@ -60,6 +62,28 @@ static u16 zSide;
 static u8  sq64[128];
 static u8  pstIdx[2][128];
 
+/* history heuristic: [pezzo][casa di destinazione], valori 0..90 sempre
+ * sotto il minimo MVV-LVA delle catture (100) e dei killer (95) */
+static u8  histTab[15][64];
+
+/* struttura pedoni: hash 16 bit dei soli pedoni (mantenuto in modo
+ * incrementale da key_piece dentro make/unmake) + cache del punteggio di
+ * pawn_calc(): evaluate() gira a ogni foglia e una scansione completa
+ * delle case costa troppo; il punteggio si ricalcola solo quando la
+ * struttura pedoni cambia davvero. refresh_eval() invalida la cache a
+ * ogni ricostruzione della board (new_game, setup custom) */
+static u16 pawnKey;
+static u16 pawnCache[8][2];   /* [][0] = chiave, [][1] = punteggio (s16) */
+static u8  pawnCi;            /* indice round-robin di rimpiazzo */
+
+/* lavagne di lavoro di pawn_calc(): statiche e non ricorsive (ogni voce
+ * e' scritta prima di essere letta a ogni chiamata). Le tabelle sono
+ * lunghe 10 con sentinelle ai bordi (0 e 9): le colonne reali stanno in
+ * 1..8, cosi' i controlli f-1/f+1 non hanno casi speciali per le colonne
+ * a e h. pwBBot sentinella = 8 (nessun pedone nero "avanti"), pwWTop = 0 */
+static u8  pwWCnt[10], pwBCnt[10], pwWTop[10], pwBBot[10];
+static u8  pwW, pwB, pwWt, pwBb;    /* temporanei di colonna */
+
 /* stato del re calcolato una volta per nodo */
 static u8 pinKind[128];       /* 0 = libero, 1 = colonna, 2 = traversa,
                                  3 = diagonale \\, 4 = diagonale / */
@@ -79,16 +103,15 @@ static const u8 pinKindOfDir[8] = { 3, 1, 4, 2, 2, 4, 1, 3 };
 /* 1 = direzione ortogonale (torre/donna), 0 = diagonale (alfiere/donna) */
 static const u8 orthoDir[8] = { 0, 1, 0, 1, 1, 0, 1, 0 };
 
-static const u8 castleMask[128] = {
-    13, 15, 15, 15, 12, 15, 15, 14,  15, 15, 15, 15, 15, 15, 15, 15,
-    15, 15, 15, 15, 15, 15, 15, 15,  15, 15, 15, 15, 15, 15, 15, 15,
-    15, 15, 15, 15, 15, 15, 15, 15,  15, 15, 15, 15, 15, 15, 15, 15,
-    15, 15, 15, 15, 15, 15, 15, 15,  15, 15, 15, 15, 15, 15, 15, 15,
-    15, 15, 15, 15, 15, 15, 15, 15,  15, 15, 15, 15, 15, 15, 15, 15,
-    15, 15, 15, 15, 15, 15, 15, 15,  15, 15, 15, 15, 15, 15, 15, 15,
-    15, 15, 15, 15, 15, 15, 15, 15,  15, 15, 15, 15, 15, 15, 15, 15,
-     7, 15, 15, 15,  3, 15, 15, 11,  15, 15, 15, 15, 15, 15, 15, 15
-};
+/* maschera dei diritti costruita a runtime (setup_castling): per il 960
+ * re e torri di partenza non stanno sulle case standard */
+static u8 castleMask[128];
+
+/* case di partenza di torri e re: [colore][0=donna, 1=re]; servono per
+ * generare l'arrocco 960 (la mossa e' re -> casa della torre) */
+static u8 rookHome[2][2];
+static u8 kingHome[2];
+
 /* tabelle posizionali: riga 0 = traversa 8 (prospettiva bianco) */
 static const s8 pstPawn[64] = {
       0,  0,  0,  0,  0,  0,  0,  0,
@@ -212,6 +235,14 @@ void init_engine(void)
             pstIdx[WHITE][sq] = (u8)(((7 - rank) << 3) | file);
             pstIdx[BLACK][sq] = q;
         }
+
+    memset(histTab, 0, sizeof(histTab));
+
+    /* struttura pedoni: chiave a zero e cache invalidata con chiavi
+     * impossibili (0xFFFF non puo' coincidere con pawnKey = 0) */
+    pawnKey = 0;
+    pawnCi = 0;
+    for (t = 0; t < 8; t++) pawnCache[t][0] = 0xFFFFu;
 }
 
 void new_game(void)
@@ -243,7 +274,7 @@ void new_game(void)
     }
 
     side = WHITE;
-    castle = C_WK | C_WQ | C_BK | C_BQ;
+    setup_castling(0, 7, 112, 119);
     epSq = -1;
     halfmove = 0;
     kingSq[WHITE] = 4;
@@ -329,6 +360,14 @@ u8 in_check(void)
     return attacked(kingSq[side], (u8)(side ^ 1));
 }
 
+/* il re del colore c e' sotto scacco nella posizione attuale (senza
+ * toccare il lato al tratto): serve all'INK per segnalare lo scacco
+ * dato dall'umano */
+u8 in_check_of(u8 c)
+{
+    return attacked(kingSq[c], (u8)(c ^ 1));
+}
+
 /* ------------------------------------------------------------------ */
 /* generazione mosse                                                   */
 /* ------------------------------------------------------------------ */
@@ -365,23 +404,115 @@ static void add_promos(u16 *list, u8 from, u8 to)
 }
 #endif
 
+/* Imposta re e torri di partenza (case 0x88) e abilita l'arrocco: la
+ * maschera dei diritti viene costruita su quelle case, cosi' il 960 usa
+ * lo stesso percorso della partita standard. Da chiamare con la board
+ * gia' riempita (serve per trovare i re). */
+void setup_castling(u8 wq, u8 wk, u8 bq, u8 bk)
+{
+    u8 s;
+
+    rookHome[0][0] = wq; rookHome[0][1] = wk;
+    rookHome[1][0] = bq; rookHome[1][1] = bk;
+    for (s = 0; s < 128; s++) castleMask[s] = 15;
+    for (s = 0; s < 128; s++) {
+        if (s & 0x88) continue;
+        if (PT(board[s]) == KING) {
+            u8 c = PC(board[s]);
+            kingHome[c] = s;
+            castleMask[s] = (u8)(castleMask[s] &
+                (c == WHITE ? (u8)~(C_WK | C_WQ) : (u8)~(C_BK | C_BQ)));
+        }
+    }
+    castleMask[wq] = (u8)(castleMask[wq] & (u8)~C_WQ);
+    castleMask[wk] = (u8)(castleMask[wk] & (u8)~C_WK);
+    castleMask[bq] = (u8)(castleMask[bq] & (u8)~C_BQ);
+    castleMask[bk] = (u8)(castleMask[bk] & (u8)~C_BK);
+    castle = C_WK | C_WQ | C_BK | C_BQ;
+}
+
+/* arrocco (960): la mossa e' re -> casa della propria torre; in alternativa
+ * accetta la codifica standard re +/-2 (mosse archiviate delle famose).
+ * Controlla diritti, percorsi liberi (re e torre si scavalcano a vicenda)
+ * e case battute: il re non deve essere sotto scacco ne' attraversare o
+ * arrivare su una casa battuta (la torre puo', e puo' anche scoprirla). */
+static u8 castle_ok(u16 m)
+{
+    VLOCAL u8 from, to, c, wing, kingTo, rookTo, f, f1, st, sq, ok;
+
+    from = M_FROM(m); to = M_TO(m);
+    c = side;
+    if (PT(board[from]) != KING || PC(board[from]) != c) return 0;
+    if ((from & 0x70) != (to & 0x70)) return 0;
+
+    if (board[to] == MAKE_PIECE(ROOK, c)) {
+        wing = (u8)((to & 7) > (from & 7));
+    } else if (to == (u8)(from + 2) || (from >= 2 && to == (u8)(from - 2))) {
+        wing = (u8)(to > from);
+        to = (u8)((from & 0x70) | (wing ? 7 : 0));
+        if (board[to] != MAKE_PIECE(ROOK, c)) return 0;
+    } else {
+        return 0;
+    }
+
+    if (!(castle & ((c == WHITE) ? (wing ? C_WK : C_WQ)
+                                 : (wing ? C_BK : C_BQ)))) return 0;
+
+    kingTo = (u8)((from & 0x70) | (wing ? 6 : 2));
+    rookTo = (u8)((from & 0x70) | (wing ? 5 : 3));
+
+    /* percorso del re: tutte libere salvo la casa della torre */
+    if ((from & 7) != (kingTo & 7)) {
+        f = from & 7; f1 = kingTo & 7;
+        st = (u8)(f < f1 ? 1 : 7);          /* 7 = -1 nel giro del file (mod 8) */
+        for (f = (u8)(f + st); ; f = (u8)((f + st) & 7)) {
+            sq = (u8)((from & 0x70) | f);
+            if (sq != to && board[sq] != EMPTY) return 0;
+            if (f == f1) break;
+        }
+    }
+    /* percorso della torre: tutte libere salvo la casa del re */
+    if ((to & 7) != (rookTo & 7)) {
+        f = to & 7; f1 = rookTo & 7;
+        st = (u8)(f < f1 ? 1 : 7);
+        for (f = (u8)(f + st); ; f = (u8)((f + st) & 7)) {
+            sq = (u8)((from & 0x70) | f);
+            if (sq != from && board[sq] != EMPTY) return 0;
+            if (f == f1) break;
+        }
+    }
+
+    /* case battute: re e torre tolti (il re scopre linee, la torre lascia
+     * il varco); si controlla re al tratto, attraversamento e arrivo */
+    board[from] = EMPTY;
+    board[to] = EMPTY;
+    ok = (u8)(!attacked(from, (u8)(c ^ 1)) &&
+              !attacked(kingTo, (u8)(c ^ 1)));
+    if (ok && (from & 7) != (kingTo & 7)) {
+        f = from & 7; f1 = kingTo & 7;
+        st = (u8)(f < f1 ? 1 : 7);
+        for (f = (u8)(f + st); ok && f != f1; f = (u8)((f + st) & 7)) {
+            sq = (u8)((from & 0x70) | f);
+            if (attacked(sq, (u8)(c ^ 1))) ok = 0;
+        }
+    }
+    board[from] = MAKE_PIECE(KING, c);
+    board[to] = MAKE_PIECE(ROOK, c);
+    return ok;
+}
+
 /* arrocco: generato a parte (serve attacked()), usato anche dal path asm */
 static void add_castling(u16 *list)
 {
-    if (side == WHITE && kingSq[WHITE] == 4) {
-        if ((castle & C_WK) && !board[5] && !board[6] &&
-            !attacked(4, BLACK) && !attacked(5, BLACK))
-            ADD_MOVE(MK_MOVE(4, 6, 0));
-        if ((castle & C_WQ) && !board[1] && !board[2] && !board[3] &&
-            !attacked(4, BLACK) && !attacked(3, BLACK))
-            ADD_MOVE(MK_MOVE(4, 2, 0));
-    } else if (side == BLACK && kingSq[BLACK] == 116) {
-        if ((castle & C_BK) && !board[117] && !board[118] &&
-            !attacked(116, WHITE) && !attacked(117, WHITE))
-            ADD_MOVE(MK_MOVE(116, 118, 0));
-        if ((castle & C_BQ) && !board[113] && !board[114] && !board[115] &&
-            !attacked(116, WHITE) && !attacked(115, WHITE))
-            ADD_MOVE(MK_MOVE(116, 114, 0));
+    u8 w, fl;
+
+    if (kingSq[side] != kingHome[side]) return;
+    for (w = 0; w < 2; w++) {
+        fl = (u8)((side == WHITE) ? (w ? C_WK : C_WQ) : (w ? C_BK : C_BQ));
+        if ((castle & fl) &&
+            board[rookHome[side][w]] == MAKE_PIECE(ROOK, side) &&
+            castle_ok(MK_MOVE(kingSq[side], rookHome[side][w], 0)))
+            ADD_MOVE(MK_MOVE(kingSq[side], rookHome[side][w], 0));
     }
 }
 
@@ -540,10 +671,11 @@ static s16 pval(u8 p, u8 sq)
 
 void refresh_eval(void)
 {
-    u8 rank, file, sq, p, t;
+    u8 rank, file, sq, p, t, i;
 
     evalWhite = 0;
     npm = 0;
+    pawnKey = 0;
     for (rank = 0; rank < 8; rank++)
         for (file = 0; file < 8; file++) {
             sq = (u8)((rank << 4) | file);
@@ -552,7 +684,12 @@ void refresh_eval(void)
             evalWhite = (s16)(evalWhite + pval(p, sq));
             t = PT(p);
             if (t != PAWN && t != KING) npm = (s16)(npm + pieceVal[t]);
+            else if (t == PAWN) pawnKey ^= zPiece[p][sq64[sq]];
         }
+    /* cache invalidata con chiavi impossibili rispetto al pawnKey
+     * corrente: nessun falso hit dopo setup, new_game o undo di coppia */
+    for (i = 0; i < 8; i++) pawnCache[i][0] = (u16)(pawnKey ^ 0xFFFFu);
+    pawnCi = 0;
 }
 
 static u8 is_promo(u16 m)
@@ -563,13 +700,19 @@ static u8 is_promo(u16 m)
 
 static void key_piece(u8 sq, u8 pc)
 {
-    if (pc) posKey ^= zPiece[pc][sq64[sq]];
+    if (pc) {
+        posKey ^= zPiece[pc][sq64[sq]];
+        /* le chiamate in make_move coprono gia' partenze, arrivi, catture
+         * (anche en passant) e promozioni: la stessa mossa aggiorna
+         * l'hash della sola struttura pedoni */
+        if (PT(pc) == PAWN) pawnKey ^= zPiece[pc][sq64[sq]];
+    }
 }
 
 static void make_move(u16 m)
 {
     VLOCAL Undo *u;
-    VLOCAL u8 from, to, pr, pc, cap, t, c, capSq, np, r;
+    VLOCAL u8 from, to, pr, pc, cap, t, c, capSq, np, r, kingTo;
 
     u = &undos[histPly];
     from = M_FROM(m); to = M_TO(m); pr = M_PROMO(m);
@@ -582,7 +725,9 @@ static void make_move(u16 m)
     u->moved    = pc;
     u->rookFrom = 0xFF;
     u->rookTo   = 0xFF;
+    u->kingTo   = to;
     u->key      = posKey;
+    u->pawnKey  = pawnKey;
     u->eval     = evalWhite;
     u->npm      = npm;
 
@@ -590,6 +735,29 @@ static void make_move(u16 m)
     c = PC(pc);
     cap = board[to];
     capSq = to;
+    kingTo = to;
+
+    /* arrocco (960): il re arriva sulla casa della propria torre; in
+     * alternativa la codifica standard re +/-2 (mosse archiviate). In
+     * entrambi i casi non e' una cattura: la torre e' la nostra */
+    if (t == KING && (from & 0x70) == (to & 0x70) &&
+        (board[to] == MAKE_PIECE(ROOK, c) || to == (u8)(from + 2) ||
+         (from >= 2 && to == (u8)(from - 2)))) {
+        if (board[to] == MAKE_PIECE(ROOK, c)) {
+            u8 kside = (u8)((to & 7) > (from & 7));
+            kingTo = (u8)((from & 0x70) | (kside ? 6 : 2));
+            u->rookFrom = to;
+            u->rookTo   = (u8)((from & 0x70) | (kside ? 5 : 3));
+        } else if (to == (u8)(from + 2)) {
+            u->rookFrom = (u8)(to + 1);
+            u->rookTo   = (u8)(to - 1);
+        } else {
+            u->rookFrom = (u8)(to - 2);
+            u->rookTo   = (u8)(to + 1);
+        }
+        u->kingTo = kingTo;
+        cap = 0;
+    }
 
     if (t == PAWN && cap == 0 && epSq >= 0 && to == (u8)epSq) {
         /* en passant */
@@ -622,23 +790,30 @@ static void make_move(u16 m)
         npm = (s16)(npm + pieceVal[promoType[pr]]);
     }
     if (t == PAWN || cap) halfmove = 0;
+    else                  halfmove++;   /* altrimenti la regola delle 50 mosse
+                                                 * (e il conteggio ripetizioni) non
+                                                 * scatta mai */
 
     if (t == KING) {
-        kingSq[c] = to;
-        if (to == (u8)(from + 2)) {
-            u->rookFrom = (u8)(to + 1);
-            u->rookTo = (u8)(to - 1);
-        } else if (from >= 2 && to == (u8)(from - 2)) {
-            u->rookFrom = (u8)(to - 2);
-            u->rookTo = (u8)(to + 1);
-        }
         if (u->rookFrom != 0xFF) {
-            r = board[u->rookFrom];
-            board[u->rookFrom] = 0;
+            r = MAKE_PIECE(ROOK, c);
+            /* in 960 le case to (= casa della torre), kingTo (colonna
+             * c/g) e rookTo (colonna d/f) possono sovrapporsi a coppie:
+             * prima si libera la casa della torre, poi si sposta la
+             * torre, infine atterra il re */
+            board[to] = 0;
+            if (u->rookFrom != to) board[u->rookFrom] = 0;
             board[u->rookTo] = r;
+            board[kingTo] = pc;
+            kingSq[c] = kingTo;
             key_piece(u->rookFrom, r);
             key_piece(u->rookTo, r);
             evalWhite = (s16)(evalWhite + pval(r, u->rookTo) - pval(r, u->rookFrom));
+            key_piece(to, pc);
+            key_piece(kingTo, pc);
+            evalWhite = (s16)(evalWhite - pval(pc, to) + pval(pc, kingTo));
+        } else {
+            kingSq[c] = to;
         }
     }
 
@@ -673,9 +848,14 @@ static void unmake_move(u16 m)
     board[from] = u->moved;
     board[to] = 0;
     if (u->captured) board[u->capSq] = u->captured;
-    if (u->rookFrom != 0xFF) {
-        board[u->rookFrom] = board[u->rookTo];
-        board[u->rookTo] = 0;
+    if (u->rookFrom != 0xFF) {            /* arrocco */
+        if (u->kingTo != from) board[u->kingTo] = 0;
+        board[u->rookFrom] = MAKE_PIECE(ROOK, side);
+        /* in 960 rookTo puo' coincidere con rookFrom (torre sulla
+         * colonna c/f: non si muove) oppure con from (re che parte
+         * dalla colonna d): in entrambi i casi non va azzerata */
+        if (u->rookTo != from && u->rookTo != u->rookFrom)
+            board[u->rookTo] = 0;
     }
     if (PT(u->moved) == KING) kingSq[PC(u->moved)] = from;
 
@@ -683,6 +863,7 @@ static void unmake_move(u16 m)
     epSq = u->ep;
     halfmove = u->halfmove;
     posKey = u->key;
+    pawnKey = u->pawnKey;
     evalWhite = u->eval;
     npm = u->npm;
 }
@@ -715,7 +896,7 @@ void commit_move(u16 m)
        gamePly + (MAXSEARCH - 1): compatta PRIMA che gamePly possa
        far sforare il buffer (il vecchio limite MAXKEYS-4 era troppo
        alto e con gamePly=315 + 9 ply scriveva oltre keyHist[319]). */
-    if (gamePly >= (u8)(MAXKEYS - MAXSEARCH - 1)) {
+    if (gamePly >= (u16)(MAXKEYS - MAXSEARCH - 1)) {
         /* compatta la storia: restano le ultime 64 posizioni */
         for (i = 0; i < 64; i++) keyHist[i] = keyHist[gamePly - 63 + i];
         gamePly = 63;
@@ -819,6 +1000,12 @@ static u8 is_legal(u16 m)
 
     if (PT(pc) == KING) {
         VLOCAL u8 ok;
+        /* arrocco: i controlli completi sono in castle_ok (percorsi e
+         * case battute); il test generico qui sotto non basterebbe */
+        if ((from & 0x70) == (to & 0x70) &&
+            (board[to] == MAKE_PIECE(ROOK, side) || to == (u8)(from + 2) ||
+             (from >= 2 && to == (u8)(from - 2))))
+            return castle_ok(m);
         /* il re va tolto dalla scacchiera: puo' scoprire una linea */
         board[from] = 0;
         ok = (u8)(!attacked(to, (u8)(side ^ 1)));
@@ -862,6 +1049,124 @@ u8 has_legal_moves(void)
     return (u8)(legal_moves(buf) != 0);
 }
 
+/* 1 se chi ha il tratto puo' dare matto con una sola mossa: il matto
+ * imminente prevale sulle patte automatiche (regola dei 75 halfmove,
+ * ripetizione), che altrimenti chiuderebbero la partita con "PATTA"
+ * proprio quando il matto e' a portata. */
+u8 mate_in_one(void)
+{
+    static u16 list[MAXMOVES];
+    static u16 buf[MAXMOVES];
+    u8 n = legal_moves(list);
+    u8 i;
+
+    for (i = 0; i < n; i++) {
+        u8 mate;
+        if (!push_move(list[i])) continue;
+        mate = (u8)(legal_moves(buf) == 0 && in_check());
+        pop_move(list[i]);
+        if (mate) return 1;
+    }
+    return 0;
+}
+
+/* L'UI puo' mandare l'arrocco come re +/-2 (tastiera e1g1): lo si traduce
+ * nella forma re-prende-torre usata dal 960; le mosse normali restano
+ * invariate. */
+u16 castle_normalize(u16 m)
+{
+    u8 from = M_FROM(m), to = M_TO(m);
+
+    if (PT(board[from]) == KING && PC(board[from]) == side &&
+        (from & 0x70) == (to & 0x70) &&
+        board[to] != MAKE_PIECE(ROOK, side)) {
+        if (to == (u8)(from + 2))
+            return MK_MOVE(from, rookHome[side][1], 0);
+        if (from >= 2 && to == (u8)(from - 2))
+            return MK_MOVE(from, rookHome[side][0], 0);
+    }
+    return m;
+}
+
+/* ------------------------------------------------------------------ */
+/* struttura pedoni (da chess2026)                                     */
+/* ------------------------------------------------------------------ */
+
+/* bonus pedone passato per traversa di avanzamento (bianco: r = 1..6,
+ * nero: 7 - r): cresce veloce vicino alla promozione, 0 sulle traverse
+ * impossibili per un pedone. dblPen/isoPen indicizzate per numero di
+ * pedoni: raddoppiati -12 per pedone in eccesso, isolati -14 a pedone.
+ * Bonus max 80 < minimo MVV-LVA 100: l'ordinamento resta stabile */
+static const s8 passBonus[8] = { 0, 2, 6, 14, 28, 50, 80, 0 };
+static const s8 dblPen[8]    = { 0, 12, 24, 36, 48, 60, 72, 84 };
+static const s8 isoPen[9]    = { 0, 14, 28, 42, 56, 70, 84, 98, 112 };
+
+static s16 pawn_calc(void)
+{
+    u8 f, r, s, p;
+    s16 v;
+
+    for (f = 0; f < 10; f++) {
+        pwWCnt[f] = 0; pwBCnt[f] = 0;
+        pwWTop[f] = 0; pwBBot[f] = 8;
+    }
+    /* una colonna alla volta: il bianco piu' spinto e' l'ultimo visto
+     * (le traverse crescono), il nero piu' avanzato e' il primo visto */
+    for (f = 0; f < 8; f++) {
+        pwW = 0; pwB = 0; pwWt = 0; pwBb = 8;
+        for (r = 0, s = f; r < 8; r++, s += 16) {
+            p = board[s];
+            if (!p || PT(p) != PAWN) continue;
+            if (PC(p) == WHITE) { pwW++; pwWt = r; }
+            else { if (pwB == 0) pwBb = r; pwB++; }
+        }
+        pwWCnt[f + 1] = pwW; pwBCnt[f + 1] = pwB;
+        pwWTop[f + 1] = pwWt; pwBBot[f + 1] = pwBb;
+    }
+    /* penalita' e passati nella stessa passata: il bianco in colonna f
+     * alla traversa r e' passato se non esiste pedone nero (traversa < r)
+     * in f-1..f+1, cioe' pwBBot >= r su tutte; per il nero vale il
+     * simmetrico con pwWTop <= r. Bonus solo al pedone piu' avanzato */
+    v = 0;
+    for (f = 1; f < 9; f++) {
+        r = pwWTop[f];
+        if (pwWCnt[f]) {
+            v = (s16)(v - dblPen[pwWCnt[f] - 1]);
+            if (pwWCnt[f - 1] == 0 && pwWCnt[f + 1] == 0)
+                v = (s16)(v - isoPen[pwWCnt[f]]);
+            if (pwBBot[f - 1] >= r && pwBBot[f] >= r && pwBBot[f + 1] >= r)
+                v = (s16)(v + passBonus[r]);
+        }
+        r = pwBBot[f];
+        if (pwBCnt[f]) {
+            v = (s16)(v + dblPen[pwBCnt[f] - 1]);
+            if (pwBCnt[f - 1] == 0 && pwBCnt[f + 1] == 0)
+                v = (s16)(v + isoPen[pwBCnt[f]]);
+            if (pwWTop[f - 1] <= r && pwWTop[f] <= r && pwWTop[f + 1] <= r)
+                v = (s16)(v - passBonus[7 - r]);
+        }
+    }
+    return v;
+}
+
+/* cache a 8 voci indicizzata dal pawnKey: il punteggio dipende solo dalla
+ * struttura pedoni, quindi ogni struttura si calcola una volta per ricerca
+ * anche se evaluate() gira a migliaia di foglie */
+static s16 pawn_struct(void)
+{
+    u8 i;
+    s16 v;
+
+    for (i = 0; i < 8; i++)
+        if (pawnCache[i][0] == pawnKey)
+            return (s16)pawnCache[i][1];
+    v = pawn_calc();
+    pawnCache[pawnCi][0] = pawnKey;
+    pawnCache[pawnCi][1] = (u16)v;
+    pawnCi = (u8)((pawnCi + 1) & 7);
+    return v;
+}
+
 /* ------------------------------------------------------------------ */
 /* valutazione                                                         */
 /* ------------------------------------------------------------------ */
@@ -872,6 +1177,8 @@ s16 evaluate(void)
     VLOCAL u8 iw, ib;
 
     v = evalWhite;
+
+    v = (s16)(v + pawn_struct());
 
     if (npm <= 1300) {
         iw = pstIdx[WHITE][kingSq[WHITE]];
@@ -888,7 +1195,8 @@ s16 evaluate(void)
 
 u8 repetition_count(void)
 {
-    u8 i, cnt = 0;
+    u16 i;                    /* u16: lim puo' superare 255 (halfmove e' u16) */
+    u8  cnt = 0;
     u16 base = (u16)((u16)gamePly + (u16)histPly);
     u16 lim = halfmove;
 
@@ -943,6 +1251,9 @@ u8 insufficient_material(void)
 u8 quiesceMax = 4;      /* profondita' massima della quiescenza */
 u8 thinkSeconds = 0;    /* 0 = nessun limite di tempo */
 u8 thinkDepth;          /* ultima profondita' completata */
+/* 1 = la ricerca ignora i tagli di patta automatica (50/75 halfmove e
+ * ripetizione): serve al probe dei matti in orizzonte del firmware */
+u8 blindDraws = 0;
 
 static u16 killer[MAXPLY][2];   /* mosse che hanno causato un taglio */
 
@@ -1126,7 +1437,7 @@ static s16 search(s8 depth, s16 alpha, s16 beta, u8 ply)
 {
     u16 *list;
     s16 *sc;
-    u8 n, i, k, chk, legal = 0, svTok;
+    u8 n, i, k, kq, ord, chk, legal = 0, svTok;
     u16 m;
     s16 score, best = -EVAL_INF;
 
@@ -1135,7 +1446,15 @@ static s16 search(s8 depth, s16 alpha, s16 beta, u8 ply)
     time_check();
     if (stopFlag) return 0;
     if (ply >= (u8)(MAXPLY - 1)) return evaluate();
-    if (halfmove >= 100) return 0;
+    if (!blindDraws) {
+        if (halfmove >= 100) return 0;
+    }
+    /* il taglio ripetizione resta attivo ANCHE in ricerca cieca: senza,
+     * chi ha un vantaggio netto spazza avanti e indietro (le ripetizioni
+     * valgono quanto il vantaggio) e la partita chiude su tripla/75
+     * mentre il matto tecnico era a portata di mano; con il taglio, le
+     * posizioni ripetute valgono 0: chi vince le evita e progredisce
+     * verso il matto, chi perde le cerca e si salva con la patta */
     if (halfmove >= 8 && repetition_count()) return 0;
     if (depth <= 0) return quiesce(alpha, beta, ply, 0);
 
@@ -1151,8 +1470,21 @@ static s16 search(s8 depth, s16 alpha, s16 beta, u8 ply)
     i = k;
     if (killer[ply][0]) i = promote_move(list, n, i, killer[ply][0]);
     if (killer[ply][1]) i = promote_move(list, n, i, killer[ply][1]);
+    kq = i;
+    if (kq > k) {                   /* i killer sopra la history (95) */
+        sc[k] = 95;
+        if (kq > k + 1) sc[k + 1] = 95;
+    }
+    ord = kq;
+    if (depth >= 2) {
+        /* dai nodi a depth 2 in su ordina anche le tranquille con la
+         * history: il costo della selezione e' ripagato dai tagli */
+        ord = n;
+        for (i = kq; i < n; i++)
+            sc[i] = (s16)histTab[board[M_FROM(list[i])]][sq64[M_TO(list[i])]];
+    }
     for (i = 0; i < n; i++) {
-        m = (i < k) ? pick(list, sc, k, i) : list[i];
+        m = (i < ord) ? pick(list, sc, ord, i) : list[i];
         if (chk) {
             if (!push_legal(m)) continue;
         } else {
@@ -1168,7 +1500,16 @@ static s16 search(s8 depth, s16 alpha, s16 beta, u8 ply)
         if (score > best) best = score;
         if (best > alpha) alpha = best;
         if (alpha >= beta) {
-            if (!is_tactical(m)) {          /* killer: solo mosse tranquille */
+            if (!is_tactical(m)) {          /* killer e history: solo tranquille */
+                /* history limitata: l'incremento netto e' bonus - v/4, cosi'
+                 * il valore si assesta verso 4*bonus senza incollarsi al
+                 * tetto come la vecchia saturazione. Nessuna moltiplica
+                 * o divisione: solo shift */
+                u8 pc2 = board[M_FROM(m)];
+                u8 *hp = &histTab[pc2][sq64[M_TO(m)]];
+                s16 hv = (s16)((s16)*hp + (s16)((depth + 1) * (depth + 1))
+                               - (s16)(*hp >> 2));
+                *hp = (u8)((hv > 90) ? 90 : hv);
                 killer[ply][1] = killer[ply][0];
                 killer[ply][0] = m;
             }

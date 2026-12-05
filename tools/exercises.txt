@@ -1,0 +1,262 @@
+# esercizi - sorgente per tools/exercises2h.c
+# formato per blocco (riga vuota tra i blocchi):
+#   nome (per il menu C64)
+#   FEN
+#   target vincitore obiettivo   (target: 1|2 = matto in N, 0 = tecnica;
+#                                 vincitore: w; obiettivo max 13 caratteri)
+#   soluzione SAN ('-' = nessuna fissata: esercizio tecnico)
+#
+# Posizioni e soluzioni verificate con python-chess (ricerca esaustiva
+# del matto in N esatto), con un solver esatto KPK (promozione forzata)
+# e con Stockfish 19 (matto forzato con punteggio di matto).
+
+MATTO DI DONNA
+k7/7Q/1K6/8/8/8/8/8 w - - 0 1
+1 w MATTO IN 1
+Qh8#
+
+MATTO DI TORRE
+6k1/5ppp/8/8/8/8/8/2R3K1 w - - 0 1
+1 w MATTO IN 1
+Rc8#
+
+MATTO DI CAVALLO
+7k/8/7K/4N3/8/8/8/6R1 w - - 0 1
+1 w MATTO IN 1
+Nf7#
+
+MATTO DI ALFIERE
+7k/7p/8/8/8/8/8/K1B3R1 w - - 0 1
+1 w MATTO IN 1
+Bb2#
+
+MATTO AFFOGATO
+6rk/6pp/8/6N1/8/8/8/K7 w - - 0 1
+1 w MATTO IN 1
+Nf7#
+
+DUE TORRI
+7k/R7/1R6/8/8/8/8/6K1 w - - 0 1
+1 w MATTO IN 1
+Rb8#
+
+TORRE E CAVALLO
+7k/R7/5N2/8/8/8/8/7K w - - 0 1
+1 w MATTO IN 1
+Rh7#
+
+DONNA IN CORDONE
+6k1/5ppp/8/8/8/8/8/K2Q4 w - - 0 1
+1 w MATTO IN 1
+Qd8#
+
+DONNA E CAVALLO
+5rk1/5ppp/8/6N1/8/8/8/K6Q w - - 0 1
+1 w MATTO IN 1
+Qxh7#
+
+SCALATA DI TORRI
+7k/8/8/8/8/8/R7/1R4K1 w - - 0 1
+2 w MATTO IN 2
+Ra7 Kg8 Rb8#
+
+SACCO DI DONNA
+1k6/p7/1B6/2P5/4Q3/8/8/R5K1 w - - 0 1
+2 w MATTO IN 2
+Qe8+ Kb7 Rxa7#
+
+SACCO DI TORRE
+r5k1/5ppp/8/8/8/8/1R6/1R4K1 w - - 0 1
+2 w MATTO IN 2
+Rb8+ Rxb8 Rxb8#
+
+BATTERIA Q+R
+r5k1/5ppp/8/8/8/8/1R6/1Q4K1 w - - 0 1
+2 w MATTO IN 2
+Rb8+ Rxb8 Qxb8#
+
+SCOPERTA DI ALFIERE
+1k6/p7/1B6/2P5/Q7/8/8/1R4K1 w - - 0 1
+2 w MATTO IN 2
+Ba5+ Ka8 Qe8#
+
+SACCO DI TORRE IN A7
+1k6/p7/1B6/2P5/2Q5/8/8/R5K1 w - - 0 1
+2 w MATTO IN 2
+Rxa7 Kc8 Qg8#
+
+DUE TORRI AL CENTRO
+3k4/8/8/8/8/8/8/R5KR w - - 0 1
+2 w MATTO IN 2
+Rh7 Kc8 Ra8#
+
+DONNA E TORRE
+3k4/8/8/8/8/8/8/QR4K1 w - - 0 1
+2 w MATTO IN 2
+Rb7 Kc8 Qa8#
+
+RE E TORRE 18
+7k/8/5K2/8/8/8/8/R7 w - - 0 1
+0 w MATTO TECNICO
+-
+
+RE E TORRE 19
+8/7k/8/5K2/8/8/1R6/8 w - - 0 1
+0 w MATTO TECNICO
+-
+
+RE E TORRE 20
+7k/8/4K3/8/R7/8/8/8 w - - 0 1
+0 w MATTO TECNICO
+-
+
+RE E TORRE 21
+k7/8/8/8/5K2/8/8/2R5 w - - 0 1
+0 w MATTO TECNICO
+-
+
+RE E TORRE 22
+8/k7/8/4K3/8/8/8/7R w - - 0 1
+0 w MATTO TECNICO
+-
+
+RE E TORRE 23
+7k/8/2K5/8/8/8/8/R7 w - - 0 1
+0 w MATTO TECNICO
+-
+
+RE E TORRE 24
+k7/8/5K2/8/8/8/7R/8 w - - 0 1
+0 w MATTO TECNICO
+-
+
+RE E TORRE 25
+8/7k/8/4K3/8/8/8/1R6 w - - 0 1
+0 w MATTO TECNICO
+-
+
+RE E TORRE 26
+k7/8/8/2K5/8/8/8/7R w - - 0 1
+0 w MATTO TECNICO
+-
+
+RE E TORRE 27
+7k/8/8/5K2/8/8/R7/8 w - - 0 1
+0 w MATTO TECNICO
+-
+
+RE E TORRE 28
+k7/8/3K4/8/8/8/8/6R1 w - - 0 1
+0 w MATTO TECNICO
+-
+
+RE E TORRE 29
+7k/8/8/4K3/8/8/1R6/8 w - - 0 1
+0 w MATTO TECNICO
+-
+
+RE E TORRE 30
+8/7k/8/5K2/8/R7/8/8 w - - 0 1
+0 w MATTO TECNICO
+-
+
+RE E TORRE 31
+k7/8/2K5/8/8/8/8/7R w - - 0 1
+0 w MATTO TECNICO
+-
+
+RE E TORRE 32
+7k/8/4K3/8/8/8/8/R7 w - - 0 1
+0 w MATTO TECNICO
+-
+
+RE E DONNA 33
+7k/8/5K2/8/8/8/8/Q7 w - - 0 1
+0 w MATTO TECNICO
+-
+
+RE E DONNA 34
+8/7k/8/4K3/8/8/1Q6/8 w - - 0 1
+0 w MATTO TECNICO
+-
+
+RE E DONNA 35
+k7/8/2K5/8/8/8/8/7Q w - - 0 1
+0 w MATTO TECNICO
+-
+
+RE E DONNA 36
+7k/8/8/5K2/8/Q7/8/8 w - - 0 1
+0 w MATTO TECNICO
+-
+
+RE E DONNA 37
+k7/8/3K4/8/8/8/8/6Q1 w - - 0 1
+0 w MATTO TECNICO
+-
+
+RE E DONNA 38
+7k/8/4K3/8/8/8/8/1Q6 w - - 0 1
+0 w MATTO TECNICO
+-
+
+RE E DONNA 39
+k7/8/8/2K5/8/8/7Q/8 w - - 0 1
+0 w MATTO TECNICO
+-
+
+RE E DONNA 40
+8/7k/8/5K2/8/8/Q7/8 w - - 0 1
+0 w MATTO TECNICO
+-
+
+PEDONE IN E4
+4k3/8/8/4K3/4P3/8/8/8 w - - 0 1
+0 w PROMOZIONE
+-
+
+PEDONE IN E5
+4k3/8/4K3/4P3/8/8/8/8 w - - 0 1
+0 w PROMOZIONE
+-
+
+PEDONE IN C5
+2k5/8/2K5/2P5/8/8/8/8 w - - 0 1
+0 w PROMOZIONE
+-
+
+PEDONE IN F4
+5k2/8/8/5K2/5P2/8/8/8 w - - 0 1
+0 w PROMOZIONE
+-
+
+PEDONE IN D5
+3k4/8/3K4/3P4/8/8/8/8 w - - 0 1
+0 w PROMOZIONE
+-
+
+PEDONE IN E3
+8/4k3/8/8/4K3/4P3/8/8 w - - 0 1
+0 w PROMOZIONE
+-
+
+PEDONE IN B5
+1k6/8/1K6/1P6/8/8/8/8 w - - 0 1
+0 w PROMOZIONE
+-
+
+PEDONE IN G5
+6k1/8/6K1/6P1/8/8/8/8 w - - 0 1
+0 w PROMOZIONE
+-
+
+PEDONE IN C4
+2k5/8/8/2K5/2P5/8/8/8 w - - 0 1
+0 w PROMOZIONE
+-
+
+PEDONE IN F5
+5k2/8/5K2/5P2/8/8/8/8 w - - 0 1
+0 w PROMOZIONE
+-
+
