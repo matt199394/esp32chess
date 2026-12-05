@@ -186,6 +186,16 @@ static const char * const fameLabel[FAME_N] = {
  * esercizi). */
 static u8 exActive = 0xFF;
 
+/* replay di una partita famosa in corso: nomi completi e data sotto il
+ * titolo, abbreviazioni nelle testate di "MOSSE" e del bilancio
+ * materiale (azzerrato da game_reset_local per le partite normali) */
+static u8   fameMode;               /* 1 = replay famosa attivo             */
+static char fameW[15], fameB[15];   /* nomi per intero (bianco, nero); il
+                                     * display mostra al massimo 13 car.    */
+static char fameDate[11];           /* anno + eventuale numero di gara      */
+static char fameW3[4], fameB3[4];   /* prime 3 lettere: testata "MOSSE"     */
+static char fameW2[3], fameB2[3];   /* prime 2 lettere: righe su "bal"      */
+
 static u8 humanColor;
 static u8 level;
 static u8 flip;                     /* 1 = scacchiera ruotata (umano nero) */
@@ -971,6 +981,16 @@ static void timers_reset(void)
 }
 
 /* m:ss da secondi */
+static void scr_putsn(u8 x, u8 y, const char *s, u8 maxc, u8 color)
+{
+    while (*s && maxc) {
+        scr_put(x, y, to_screen(*s), color);
+        x++;
+        s++;
+        maxc--;
+    }
+}
+
 static void scr_time(u8 x, u8 y, u32 s, u8 color)
 {
     unsigned int m = (unsigned int)((s / 60UL) % 100);
@@ -1056,14 +1076,17 @@ static void show_material(void)
         }
     }
 
-    colTop = aiVsAi ? WHITE : humanColor;
+    colTop = (fameMode || aiVsAi) ? WHITE : humanColor;
     colBot = (u8)(1 - colTop);
 
     for (ms = 0; ms < 2; ms++) {
         const char *lab;
         u8 capCol;
-        if (ms) { lab = aiVsAi ? "AI2" : "AI"; capCol = colTop; }
-        else    { lab = aiVsAi ? "AI1" : "TU"; capCol = colBot; }
+        if (fameMode)                             /* replay: 2 lettere    */
+            lab = ms ? fameB2 : fameW2;
+        else if (ms) { lab = aiVsAi ? "AI2" : "AI"; }
+        else         { lab = aiVsAi ? "AI1" : "TU"; }
+        capCol = ms ? colTop : colBot;
         x = 0;
         while ((buf[x] = lab[x]) != 0) x++;
         buf[x++] = ':';
@@ -1270,8 +1293,14 @@ static void show_history(void)
     u8 row, pos, num;
 
     scr_puts(0, HIST_HEAD, aiVsAi ? "MOSSE" : "MOSSE u=undo", COLOR_WHITE);
-    scr_puts(0, HIST_COLROW, aiVsAi ? "AI1" : "YOU", COLOR_WHITE);
-    scr_puts(7, HIST_COLROW, aiVsAi ? "AI2" : "AI", COLOR_WHITE);
+    if (fameMode) {
+        /* replay: prime 3 lettere dei giocatori, colore del giocatore */
+        scr_puts(0, HIST_COLROW, fameW3, COLOR_WHITE);
+        scr_puts(7, HIST_COLROW, fameB3, COLOR_CYAN);
+    } else {
+        scr_puts(0, HIST_COLROW, aiVsAi ? "AI1" : "YOU", COLOR_WHITE);
+        scr_puts(7, HIST_COLROW, aiVsAi ? "AI2" : "AI", COLOR_WHITE);
+    }
     for (row = 0; row < HIST_ROWS; row++)
         scr_blank(0, HIST_ROW + row, PANEL_W, COLOR_BLACK);
 
@@ -1792,6 +1821,9 @@ static void drain_link(void) {
             if (n > 200) { put_msg("FLOOD", COLOR_LIGHTRED); return; }
         }
     }
+    /* via il contatore: resta scritto sotto "PENSO..." alla partita
+     * successiva (solo FLOOD resta visibile: e' un vero allarme) */
+    scr_blank(0, MSG_ROW, PANEL_W, COLOR_BLACK);
 }
 
 /* Ritorna 1 se e' arrivato l'ACK, 0 su timeout/errore. La consegna dei
@@ -2202,28 +2234,44 @@ static u8 ask_fame(void)
     }
 }
 
-/* nome della partita sotto il titolo -> NOMI DEI GIOCATORI: bianco sulla
- * riga sotto "ESP32CHESS" (MOVE_ROW), nero sull'ultima riga del pannello
- * (OVER_KEY_ROW). L'etichetta e' "BIANCO-NERO anno game": il bianco e'
- * fino al primo '-', il nero dal '-' fino allo spazio (anno/game fuori). */
+/* L'etichetta e' "BIANCO-NERO anno game": i nomi per intero e la data
+ * (anno e numero di gara) stanno sotto "ESP32CHESS" nelle righe dei
+ * cronometri/valutazione, libere nel replay (niente nomi su MOVE_ROW e
+ * sull'ultima riga). Bianco = fino al primo '-', nero dal '-' fino allo
+ * spazio, il resto e' la data. Colori: bianco=bianco, nero=cyan,
+ * data=grigio. */
 static void fame_show_name(u8 idx)
 {
-    char w[14], b[14];
     const char *s = fameLabel[idx];
     u8 i = 0, j;
 
+    fameMode = 1;
+    for (j = 0; j < 14; j++) { fameW[j] = 0; fameB[j] = 0; }
+    fameW[14] = fameB[14] = 0;
+    for (j = 0; j < 10; j++) fameDate[j] = 0;
+
+    while (s[i] && s[i] != '-' && i < 14) { fameW[i] = s[i]; i++; }
+    if (s[i] == '-') i++;
+    while (s[i] == ' ') i++;
+    for (j = 0; s[i] && s[i] != ' ' && j < 14; i++) fameB[j++] = s[i];
+    while (s[i] == ' ') i++;                       /* resto = data/gara */
+    for (j = 0; s[i] && j < 10; i++) fameDate[j++] = s[i];
+
+    for (j = 0; j < 3; j++) {
+        fameW3[j] = fameW[j];                      /* nomi piu' corti di 3 */
+        fameB3[j] = fameB[j];                      /* non esistono (TAL)   */
+    }
+    fameW3[3] = fameB3[3] = 0;
+    fameW2[0] = fameW[0]; fameW2[1] = fameW[1]; fameW2[2] = 0;
+    fameB2[0] = fameB[0]; fameB2[1] = fameB[1]; fameB2[2] = 0;
+
+    /* niente nomi su MOVE_ROW e sull'ultima riga del pannello */
     scr_blank(0, MOVE_ROW, PANEL_W, COLOR_BLACK);
     scr_blank(0, OVER_KEY_ROW, PANEL_W, COLOR_BLACK);
 
-    while (s[i] && s[i] != '-' && i < 13) { w[i] = s[i]; i++; }
-    w[i] = 0;
-    scr_puts(0, MOVE_ROW, w, COL_TITLE);
-
-    if (s[i] == '-') i++;
-    while (s[i] == ' ') i++;
-    for (j = 0; s[i] && s[i] != ' ' && j < 13; i++) b[j++] = s[i];
-    b[j] = 0;
-    scr_puts(0, OVER_KEY_ROW, b, COL_TITLE);
+    scr_putsn(0, TIME_YOU_ROW, fameW, PANEL_W, COLOR_WHITE);
+    scr_putsn(0, TIME_AI_ROW, fameB, PANEL_W, COLOR_CYAN);
+    scr_puts(0, VAL_ROW, fameDate, COL_HINT);
 }
 
 /* evento nel replay: 1 = avanti (joystick destra / CRSR), 2 = indietro
@@ -2588,6 +2636,7 @@ static void game_reset_local(void)
     drawNote = 0;
     joyFrom = 0xFF;
     joyCursor = 0xFF;
+    fameMode = 0;                  /* testate normali YOU/AI e TU:/AI: */
     timers_reset();
 }
 
