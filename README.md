@@ -22,6 +22,7 @@ binario a 8 bit pieni sul bus della cartuccia (`$DE00` / `$DF00` + `/NMI`).
 
 ## Indice
 
+- [Screenshot](#screenshot)
 - [Architettura](#architettura)
 - [Modalità di gioco](#modalità-di-gioco)
 - [Hardware e pinout della cartuccia](#hardware-e-pinout-della-cartuccia)
@@ -31,6 +32,15 @@ binario a 8 bit pieni sul bus della cartuccia (`$DE00` / `$DF00` + `/NMI`).
 - [Struttura del repository](#struttura-del-repository)
 - [Roadmap](#roadmap)
 - [Riferimenti](#riferimenti)
+
+---
+
+## Screenshot
+
+| | |
+|---|---|
+| ![Partita AI vs AI](docs/images/snap1.jpg) | ![Partita in corso](docs/images/snap2.jpg) |
+| ![Menu principale](docs/images/snap3.jpg) | ![Elenco partite famose](docs/images/snap4.jpg) |
 
 ---
 
@@ -387,6 +397,7 @@ c64/
   protocol.h
   Makefile         make -> chessui.prg; make cart -> chessui_prg.h + chessui.crt
 docs/
+  images/          screenshot ridimensionati per il README
   PROTOCOL.md      contratto del protocollo + trasporto fisico
   ESERCIZI.md      le 50 posizioni con soluzioni
   BUGS.md          storia dei bug analizzati e risolti
